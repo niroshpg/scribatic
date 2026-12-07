@@ -3,11 +3,11 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Scribatic, coming soon</title>
-<meta name="description" content="Scribatic transcribes speech and answers questions about your own recordings, entirely on your phone. No servers, no accounts, no network path. Coming soon for iOS and Android.">
+<title>Scribatic, private on-device transcription for iOS and Android</title>
+<meta name="description" content="Scribatic transcribes speech and answers questions about your own recordings, entirely on your phone. No servers, no accounts, no network path. On Google Play now, and in beta on iOS through TestFlight.">
 <link rel="canonical" href="https://scribatic.com">
 
-<meta property="og:title" content="Scribatic, coming soon">
+<meta property="og:title" content="Scribatic, private on-device transcription">
 <meta property="og:description" content="Scribatic transcribes speech and answers questions about your own recordings, entirely on your phone. No servers, no accounts, no network path.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://scribatic.com">
@@ -132,12 +132,59 @@
     max-width: 46ch;
   }
 
-  .coming-soon {
+  .get-it {
     font-family: 'Instrument Serif', Georgia, 'Times New Roman', serif;
     font-style: italic;
     font-size: 1.15rem;
     color: var(--fg-soft);
-    margin: 22px 0 40px;
+    margin: 22px 0 14px;
+  }
+
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 16px;
+    margin: 0 0 40px;
+  }
+
+  .badge {
+    position: relative;
+    display: inline-block;
+    line-height: 0;
+    transition: transform .15s ease, opacity .15s ease;
+  }
+
+  .badge:hover,
+  .badge:focus-visible {
+    opacity: .92;
+    transform: translateY(-1px);
+  }
+
+  .badge img {
+    display: block;
+    height: 40px;
+    width: auto;
+  }
+
+  /* Pinned to the badge's top-right corner so it reads as part of it. */
+  .badge__beta {
+    position: absolute;
+    top: -9px;
+    right: -10px;
+    display: inline-flex;
+    align-items: center;
+    background: var(--accent);
+    border: 2px solid var(--bg);
+    border-radius: 999px;
+    color: #fff;
+    font-family: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.6rem;
+    font-weight: 500;
+    letter-spacing: .06em;
+    line-height: 1;
+    padding: .22rem .45rem;
+    text-transform: uppercase;
   }
 
   ul.points {
@@ -263,7 +310,16 @@
     <p class="eyebrow">On-device speech &amp; recall</p>
     <h1>Your recordings, transcribed and searchable, without ever leaving your phone.</h1>
     <p class="lede">Scribatic transcribes speech and answers questions about your own recordings using whisper.cpp and llama.cpp, running directly on the device's own compute.</p>
-    <p class="coming-soon">Coming soon for iOS and Android.</p>
+    <p class="get-it">Available on Google Play. On iOS through TestFlight while the App Store review completes.</p>
+    <div class="badges">
+      <a class="badge" href="https://play.google.com/store/apps/details?id=com.scribatic.app" target="_blank" rel="noreferrer noopener">
+        <img src="/badges/google-play.svg" alt="Scribatic on Google Play" width="135" height="40">
+      </a>
+      <a class="badge" href="https://testflight.apple.com/join/Bz2AQ8fu" target="_blank" rel="noreferrer noopener">
+        <img src="/badges/app-store.svg" alt="Scribatic beta for iPhone and iPad, through TestFlight" width="120" height="40">
+        <span class="badge__beta">Beta</span>
+      </a>
+    </div>
 
     <ul class="points">
       <li>
@@ -318,7 +374,7 @@
 <footer class="site-footer">
   <div class="wrap">
     <p>Scribatic</p>
-    <p><a href="/privacy.html">Privacy</a> · <a href="https://github.com/niroshpg/scribatic">Source on GitHub</a></p>
+    <p><a href="/privacy.html">Privacy</a> · <a href="/terms.html">Terms</a> · <a href="https://github.com/niroshpg/scribatic">Source on GitHub</a></p>
   </div>
 </footer>
 
