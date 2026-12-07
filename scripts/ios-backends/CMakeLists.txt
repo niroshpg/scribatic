@@ -29,10 +29,15 @@ set(WHISPER_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
 # it: 128 on Apple Silicon. The last thread then writes past the buffer, which
 # corrupted the heap at random during summaries and answers on iOS (found
 # under AddressSanitizer; Android's library says 64, so it never showed).
-# Without these predefines libc++ offers no interference size, and ggml's C++
-# falls back to 64 as its C does.
+# Undefining the predefines made libc++ before the iOS 27.2 SDK offer no
+# interference size, so ggml's C++ fell back to 64 as its C does. The 27.2
+# SDK's libc++ uses the macros unconditionally and fails to compile without
+# them, so they are redefined to 64 instead: the same value either way. The
+# undefine first keeps clang from warning about redefining a builtin macro.
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-U__GCC_DESTRUCTIVE_SIZE>
-                    $<$<COMPILE_LANGUAGE:CXX>:-U__GCC_CONSTRUCTIVE_SIZE>)
+                    $<$<COMPILE_LANGUAGE:CXX>:-U__GCC_CONSTRUCTIVE_SIZE>
+                    $<$<COMPILE_LANGUAGE:CXX>:-D__GCC_DESTRUCTIVE_SIZE=64>
+                    $<$<COMPILE_LANGUAGE:CXX>:-D__GCC_CONSTRUCTIVE_SIZE=64>)
 
 add_subdirectory(${SCRIBATIC_VENDOR}/llama.cpp   llama   EXCLUDE_FROM_ALL)
 add_subdirectory(${SCRIBATIC_VENDOR}/whisper.cpp whisper EXCLUDE_FROM_ALL)

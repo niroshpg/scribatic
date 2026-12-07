@@ -93,10 +93,15 @@ target_compile_definitions(scribatic_core PUBLIC
 # it: 128 on Apple Silicon. The last thread then writes past the buffer, which
 # corrupted the heap at random during summaries and answers on iOS (found
 # under AddressSanitizer; Android's library says 64, so it never showed).
-# Without these predefines libc++ offers no interference size, and ggml's C++
-# falls back to 64 as its C does.
+# Undefining the predefines made libc++ before the Xcode 27.2 SDKs offer no
+# interference size, so ggml's C++ fell back to 64 as its C does. Those SDKs'
+# libc++ uses the macros unconditionally and fails to compile without them,
+# so they are redefined to 64 instead: the same value either way. The
+# undefine first keeps clang from warning about redefining a builtin macro.
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-U__GCC_DESTRUCTIVE_SIZE>
-                    $<$<COMPILE_LANGUAGE:CXX>:-U__GCC_CONSTRUCTIVE_SIZE>)
+                    $<$<COMPILE_LANGUAGE:CXX>:-U__GCC_CONSTRUCTIVE_SIZE>
+                    $<$<COMPILE_LANGUAGE:CXX>:-D__GCC_DESTRUCTIVE_SIZE=64>
+                    $<$<COMPILE_LANGUAGE:CXX>:-D__GCC_CONSTRUCTIVE_SIZE=64>)
 
 # ORDER IS LOAD-BEARING. Both backends vendor their own copy of ggml, and
 # whichever is added first defines the `ggml` target for the whole build; the

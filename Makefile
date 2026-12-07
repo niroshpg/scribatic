@@ -110,8 +110,8 @@ setup-ios-backends:
 	        -DBUILD_SHARED_LIBS=OFF \
 	        -DGGML_METAL=OFF \
 	        -DGGML_OPENMP=OFF \
-	        -DGGML_ACCELERATE=ON; \
-	    cmake --build $(BUILD_DIR)/ios-backends-$$sdk --config Release --parallel; \
+	        -DGGML_ACCELERATE=ON || exit 1; \
+	    cmake --build $(BUILD_DIR)/ios-backends-$$sdk --config Release --parallel || exit 1; \
 	    mkdir -p $(IOS_BACKEND_DIR)/$$sdk; \
 	    find $(BUILD_DIR)/ios-backends-$$sdk -name '*.a' -exec cp {} $(IOS_BACKEND_DIR)/$$sdk/ \; ; \
 	done
