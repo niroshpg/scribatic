@@ -24,7 +24,11 @@ struct ModelSetupView: View {
                     .font(.uiBodySmall)
                     .foregroundStyle(Color.inkMuted)
                     .listRowBackground(Color.paper)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
+                    // The row keeps the grouped style's rounded clip even with
+                    // the paper background, so a zero leading inset puts the
+                    // first glyph inside the corner and it is cut off. The
+                    // card contents' inset lines the paragraph up with them.
+                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 4, trailing: 16))
             }
 
             Section {
@@ -97,19 +101,6 @@ struct ModelSetupView: View {
                 SectionHeader(title: "About")
             }
 
-            // The models come only from the App Store: nothing else hosts them.
-            if model.packsUnavailable {
-                Section {
-                    Button("Try again", systemImage: "arrow.clockwise") { model.retryPacks() }
-                        .listRowBackground(Color.surfaceRaised)
-                } header: {
-                    SectionHeader(title: "App Store download unavailable")
-                } footer: {
-                    Text("The models couldn't be downloaded from the App Store. Check the connection, then try again.")
-                        .font(.uiCaption)
-                        .foregroundStyle(Color.inkMuted)
-                }
-            }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -129,6 +120,9 @@ struct ModelSetupView: View {
         .frame(maxWidth: .infinity)
         .background(Color.paper)
         .safeAreaInset(edge: .bottom) {
+            // Why Continue is disabled sits right above it: the download under
+            // way, or that the App Store didn't deliver, with the retry. The
+            // models come only from the App Store: nothing else hosts them.
             VStack(spacing: 10) {
                 if let status = model.packStatus {
                     HStack(spacing: 8) {
@@ -136,6 +130,22 @@ struct ModelSetupView: View {
                         Text(status).font(.uiLabel).foregroundStyle(Color.inkMuted)
                         Spacer()
                     }
+                } else if model.packsUnavailable {
+                    Text("The models couldn't be downloaded from the App Store. Check the connection, then try again.")
+                        .font(.uiCaption)
+                        .foregroundStyle(Color.caution)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        model.retryPacks()
+                    } label: {
+                        Label("Try again", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                } else if !model.modelsReady {
+                    Text("Continue is available once the required models are on this device.")
+                        .font(.uiCaption)
+                        .foregroundStyle(Color.inkMuted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Button {
                     Task { await model.continueFromModels() }
