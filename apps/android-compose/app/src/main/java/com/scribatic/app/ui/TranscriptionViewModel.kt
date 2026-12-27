@@ -93,6 +93,12 @@ data class TranscriptUiState(
     val playingNoteId: Long? = null,
     /** The start of the card being played; null for the whole recording. */
     val playingSpan: Long? = null,
+    /**
+     * Where the open note's recording is, or was when it was stopped: the
+     * slider under the player. Play goes on from here.
+     */
+    val playheadMs: Long = 0,
+    val playheadNoteId: Long? = null,
     /** The moment the open note should scroll to and mark, once. */
     val focusMs: Long? = null,
     /** Where back from the open note goes, when not the notes list. */
@@ -123,12 +129,16 @@ data class TranscriptUiState(
     val playFailed: Boolean = false,
     /** The accurate model is on the device: notes are finished after Stop. */
     val canRefine: Boolean = false,
+    /** Languages with a model of their own on this device: "beta" in the lists. */
+    val betaLanguages: Set<String> = emptySet(),
     /** The note being finished after Stop, what is happening and how far (-1: unknown). */
     val finishingNoteId: Long? = null,
     val finishingStep: String = "",
     val finishingProgress: Float = -1f,
     /** "auto" or the ISO 639-1 code recordings are pinned to. */
     val spokenLanguage: String = AUTO_LANGUAGE,
+    /** "system", "light" or "dark": the phone's setting unless the person chose one here. */
+    val theme: String = "system",
     /** The recording's language once known; empty while it is being detected. */
     val sessionLanguage: String = "",
 ) {
@@ -177,12 +187,23 @@ class TranscriptionViewModel(application: Application) : AndroidViewModel(applic
     private var recordingFile: File? = null
     private var recordingStartedAt = 0L
     private val playback = AudioPlayback()
+    private var playheadJob: Job? = null
     private val packs = PlayModelPacks(application)
     private val installer = ModelInstaller(application, packs)
     private val settings = application.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     init {
-        _uiState.update { it.copy(spokenLanguage = settings.getString("language", AUTO_LANGUAGE) ?: AUTO_LANGUAGE) }
+        _uiState.update {
+            it.copy(
+                spokenLanguage = settings.getString("language", AUTO_LANGUAGE) ?: AUTO_LANGUAGE,
+                theme = settings.getString("theme", "system") ?: "system",
+            )
+        }
+    }
+
+    fun setTheme(theme: String) {
+        settings.edit().putString("theme", theme).apply()
+        _uiState.update { it.copy(theme = theme) }
     }
 
     fun setSpokenLanguage(code: String) {
@@ -269,6 +290,7 @@ class TranscriptionViewModel(application: Application) : AndroidViewModel(applic
                     failure = null,
                     canIdentifySpeakers = created.canIdentifySpeakers(),
                     canRefine = created.canRefine(),
+                    betaLanguages = spokenLanguages.filter { created.hasLanguageModel(it) }.toSet(),
                     notes = created.listNotes(),
                 )
             }
@@ -760,9 +782,13 @@ class TranscriptionViewModel(application: Application) : AndroidViewModel(applic
      * then speakers from its words. Queued behind any note still finishing.
      * The "Saving…" notification stays up throughout, unless a new recording
      * has taken it over.
+     *
+     * With a [language], the recording is transcribed in it whatever was
+     * detected: for a note whose language was detected wrongly.
      */
-    fun finishNote(id: Long) {
+    fun finishNote(id: Long, language: String? = null) {
         val engine = engine ?: return
+        if (language != null && _uiState.value.playingNoteId == id) stopPlayback()
         val previous = finishJob
         lateinit var self: Job
         self = viewModelScope.launch(Dispatchers.Default) {
@@ -772,7 +798,7 @@ class TranscriptionViewModel(application: Application) : AndroidViewModel(applic
             val recording = note.audioPath?.let(::File)
             runCatching {
                 RecordingFiles.withEngineAudio(getApplication(), recording) { audio ->
-                    message = finishSteps(engine, id, note, audio)
+                    message = finishSteps(engine, id, note, audio, language)
                 }
             }.onFailure { message = "The recording could not be read: ${it.message}" }
             _uiState.update {
@@ -796,12 +822,18 @@ class TranscriptionViewModel(application: Application) : AndroidViewModel(applic
      * recording decoded for the engine, or null when it reads the WAV itself.
      * Returns what to tell the user, if anything went wrong.
      */
-    private suspend fun finishSteps(engine: TranscriptionEngine, id: Long, note: NoteDetail, audio: File?): String? =
+    private suspend fun finishSteps(
+        engine: TranscriptionEngine, id: Long, note: NoteDetail, audio: File?, language: String? = null,
+    ): String? =
         coroutineScope {
             var message: String? = null
             // An imported recording has no live preview to improve: its
             // transcript is written for the first time.
-            val step = if (note.hasText) "Improving transcript" else "Transcribing"
+            val step = when {
+                language != null -> "Transcribing in ${languageName(language)}"
+                note.hasText -> "Improving transcript"
+                else -> "Transcribing"
+            }
             if (engine.canRefine() && note.audioPath != null) {
                 finishing(id, step, 0f)
                 val poll = launch {
@@ -812,16 +844,20 @@ class TranscriptionViewModel(application: Application) : AndroidViewModel(applic
                         if (!recordingNow()) TranscriptionService.saving(getApplication(), "$step — ${(progress * 100).toInt()}%")
                     }
                 }
-                val status = engine.refineTranscript(id, audio)
+                val began = android.os.SystemClock.elapsedRealtime()
+                val status = if (language != null) engine.transcribeIn(id, language, audio) else engine.refineTranscript(id, audio)
+                if (BuildConfig.DEBUG) android.util.Log.i("ScribaticTiming", "$step: ${android.os.SystemClock.elapsedRealtime() - began} ms for ${note.durationMs} ms of audio")
                 poll.cancel()
-                if (status != EngineStatus.OK && status != EngineStatus.CANCELLED) message = if (step == "Transcribing") "The recording could not be transcribed: $status" else "The transcript could not be improved: $status"
+                if (status != EngineStatus.OK && status != EngineStatus.CANCELLED) message = if (step == "Improving transcript") "The transcript could not be improved: $status" else "The recording could not be transcribed: $status"
                 reloadNote(id)
             }
             if (_uiState.value.canIdentifySpeakers && note.audioPath != null &&
                 SpeakerIdentification.current(getApplication()) == SpeakerIdentification.AUTOMATIC
             ) {
                 finishing(id, "Identifying speakers", -1f)
+                val began = android.os.SystemClock.elapsedRealtime()
                 val status = engine.identifySpeakers(id, audio = audio)
+                if (BuildConfig.DEBUG) android.util.Log.i("ScribaticTiming", "Identifying speakers: ${android.os.SystemClock.elapsedRealtime() - began} ms for ${note.durationMs} ms of audio")
                 if (status != EngineStatus.OK) message = "Speakers could not be identified: $status"
             }
             message
@@ -1115,25 +1151,63 @@ class TranscriptionViewModel(application: Application) : AndroidViewModel(applic
     // -- Playback -----------------------------------------------------------------
 
     /**
-     * The whole recording, or one card of it: [fromMs] to [toMs], with a
-     * moment either side, since word times can sit a little late or early.
+     * The whole recording from [fromMs], or one card of it: [fromMs] to
+     * [toMs], with a moment either side, since word times can sit a little
+     * late or early.
      */
     fun play(note: NoteDetail, fromMs: Long = 0, toMs: Long? = null) {
         val path = note.audioPath ?: return
         stopPlayback()
         val span = if (toMs != null) fromMs else null
-        _uiState.update { it.copy(playingNoteId = note.id, playingSpan = span) }
-        playback.play(File(path), maxOf(0L, fromMs - 300), toMs?.plus(300)) {
-            // Arrives on the playback thread once the part runs out.
+        val whole = span == null
+        val start = if (whole) fromMs.coerceIn(0L, maxOf(0L, note.durationMs - 200)) else maxOf(0L, fromMs - 300)
+        _uiState.update {
+            it.copy(playingNoteId = note.id, playingSpan = span,
+                    playheadMs = if (whole) start else it.playheadMs, playheadNoteId = if (whole) note.id else it.playheadNoteId)
+        }
+        playback.play(File(path), start, toMs?.plus(300)) {
+            // Arrives on the playback thread once the part runs out, or is stopped.
             _uiState.update {
-                if (it.playingNoteId == note.id && it.playingSpan == span) it.copy(playingNoteId = null, playingSpan = null) else it
+                if (it.playingNoteId == note.id && it.playingSpan == span) {
+                    // Played to the end: the next Play starts over.
+                    it.copy(playingNoteId = null, playingSpan = null, playheadMs = if (whole) 0 else it.playheadMs)
+                } else it
+            }
+        }
+        if (whole) {
+            playheadJob = viewModelScope.launch {
+                while (_uiState.value.playingNoteId == note.id && _uiState.value.playingSpan == null) {
+                    val at = playback.positionMs.coerceAtMost(note.durationMs)
+                    _uiState.update { if (it.playingNoteId == note.id && it.playingSpan == null) it.copy(playheadMs = at) else it }
+                    delay(100)
+                }
             }
         }
     }
 
+    /** Play, from where the slider is; or stop there, to go on from later. */
+    fun togglePlayback(note: NoteDetail) {
+        val state = _uiState.value
+        if (state.playingNoteId == note.id) stopPlayback()
+        else play(note, fromMs = if (state.playheadNoteId == note.id) state.playheadMs else 0)
+    }
+
+    /** The slider moved to [ms], or "back 5 s": playback goes on from there if it was going. */
+    fun seek(note: NoteDetail, ms: Long) {
+        val to = ms.coerceIn(0L, maxOf(0L, note.durationMs))
+        val state = _uiState.value
+        if (state.playingNoteId == note.id && state.playingSpan == null) play(note, fromMs = to)
+        else _uiState.update { it.copy(playheadMs = to, playheadNoteId = note.id) }
+    }
+
     fun stopPlayback() {
+        playheadJob?.cancel()
+        playheadJob = null
+        val state = _uiState.value
+        // Where it had got to, for the whole recording: Play goes on from there.
+        val at = if (state.playingNoteId != null && state.playingSpan == null) playback.positionMs else null
+        _uiState.update { it.copy(playingNoteId = null, playingSpan = null, playheadMs = at ?: it.playheadMs) }
         playback.stop()
-        _uiState.update { it.copy(playingNoteId = null, playingSpan = null) }
     }
 
     private fun processing(step: String) {

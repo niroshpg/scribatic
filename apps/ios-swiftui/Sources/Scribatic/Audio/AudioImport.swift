@@ -66,10 +66,18 @@ enum AudioImport {
                 var status = AVAudioConverterOutputStatus.haveData
                 var error: NSError?
                 status = converter.convert(to: converted, error: &error) { _, outStatus in
+                    // Asked first: a read at the end of an M4A throws, with no
+                    // error to speak of, where one at the end of a WAV returns
+                    // nothing. Neither is a failure.
+                    if input.framePosition >= input.length {
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
                     do {
                         try input.read(into: source, frameCount: chunk)
                     } catch {
-                        readError = error
+                        // A length that was only an estimate (MP3) can end early.
+                        if input.length - input.framePosition > Int64(input.fileFormat.sampleRate) { readError = error }
                         outStatus.pointee = .endOfStream
                         return nil
                     }

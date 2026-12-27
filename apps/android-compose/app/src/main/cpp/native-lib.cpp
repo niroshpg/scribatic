@@ -16,6 +16,7 @@
 #include <android/log.h>
 
 #include "scribatic/core/EngineInterface.hpp"
+#include "scribatic/core/Utf8.hpp"
 
 #include <string>
 #include <vector>
@@ -28,6 +29,13 @@ inline scribatic::core::EngineInterface* asEngine(jlong handle) {
     return reinterpret_cast<scribatic::core::EngineInterface*>(handle);
 }
 
+/// A Java string from the core's text. Never NewStringUTF on it directly: that
+/// aborts the process on bytes that are not whole characters, and text from a
+/// speech model, or stored by an earlier build, can end part-way through one.
+jstring toJavaString(JNIEnv* env, const std::string& text) {
+    return env->NewStringUTF(scribatic::core::wellFormedUtf8(text).c_str());
+}
+
 /// Builds a String[] from `values`. One array per call is the pattern this
 /// file uses throughout: a single JNI round trip, and no Java class lookups
 /// that R8 could break by renaming.
@@ -35,7 +43,7 @@ jobjectArray toStringArray(JNIEnv* env, const std::vector<std::string>& values) 
     jclass stringClass = env->FindClass("java/lang/String");
     jobjectArray out = env->NewObjectArray(static_cast<jsize>(values.size()), stringClass, nullptr);
     for (jsize i = 0; i < static_cast<jsize>(values.size()); ++i) {
-        jstring element = env->NewStringUTF(values[static_cast<std::size_t>(i)].c_str());
+        jstring element = toJavaString(env, values[static_cast<std::size_t>(i)]);
         env->SetObjectArrayElement(out, i, element);
         env->DeleteLocalRef(element);   // a long transcript would exhaust the local table
     }
@@ -309,7 +317,7 @@ Java_com_scribatic_app_engine_TranscriptionEngine_nativeExportTranscript(
     if (handle == 0) { return env->NewStringUTF(""); }
     const std::string text = asEngine(handle)->exportTranscript(
         static_cast<std::int64_t>(noteId), includeTimestamps == JNI_TRUE, anonymise == JNI_TRUE);
-    return env->NewStringUTF(text.c_str());
+    return toJavaString(env, text);
 }
 
 // -- Speakers -------------------------------------------------------------------
@@ -357,7 +365,7 @@ JNIEXPORT jstring JNICALL
 Java_com_scribatic_app_engine_TranscriptionEngine_nativeSessionLanguage(
         JNIEnv* env, jobject /*thiz*/, jlong handle) {
     const std::string code = handle != 0 ? asEngine(handle)->sessionLanguage() : std::string();
-    return env->NewStringUTF(code.c_str());
+    return toJavaString(env, code);
 }
 
 // -- Final transcript and speaker corrections ------------------------------------
@@ -367,12 +375,27 @@ Java_com_scribatic_app_engine_TranscriptionEngine_nativeCanRefine(JNIEnv*, jobje
     return (handle != 0 && asEngine(handle)->canRefine()) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_scribatic_app_engine_TranscriptionEngine_nativeHasLanguageModel(JNIEnv* env, jobject, jlong handle,
+                                                                          jstring language) {
+    return (handle != 0 && asEngine(handle)->hasLanguageModel(toStdString(env, language))) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_scribatic_app_engine_TranscriptionEngine_nativeRefineTranscript(JNIEnv* env, jobject, jlong handle, jlong noteId,
                                                                           jstring audioPath) {
     if (handle == 0) { return static_cast<jint>(scribatic::core::EngineStatus::NotInitialized); }
     return static_cast<jint>(asEngine(handle)->refineTranscript(static_cast<std::int64_t>(noteId),
                                                                 toStdString(env, audioPath)));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_scribatic_app_engine_TranscriptionEngine_nativeTranscribeIn(JNIEnv* env, jobject, jlong handle, jlong noteId,
+                                                                      jstring audioPath, jstring language) {
+    if (handle == 0) { return static_cast<jint>(scribatic::core::EngineStatus::NotInitialized); }
+    return static_cast<jint>(asEngine(handle)->transcribeIn(static_cast<std::int64_t>(noteId),
+                                                            toStdString(env, audioPath),
+                                                            toStdString(env, language)));
 }
 
 JNIEXPORT jfloat JNICALL

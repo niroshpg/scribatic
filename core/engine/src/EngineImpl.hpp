@@ -55,7 +55,10 @@ public:
     EngineStatus markNoteSummaryStale(std::int64_t noteId) override;
     void         setLanguage(const std::string& code) override;
     bool         canRefine() const noexcept override;
+    bool         hasLanguageModel(const std::string& language) const noexcept override;
     EngineStatus refineTranscript(std::int64_t noteId, const std::string& audioPath) override;
+    EngineStatus transcribeIn(std::int64_t noteId, const std::string& audioPath,
+                              const std::string& language) override;
     float        refineProgress() const noexcept override;
     void         cancelRefine() noexcept override;
     EngineStatus setSegmentSpeaker(std::int64_t noteId, std::int64_t segmentId,
@@ -109,6 +112,9 @@ private:
     /// phrase ("you", "Thank you."), and a quiet room would fill the
     /// transcript with them.
     static constexpr float kSilenceRms = 0.001F;
+    /// How sure the live model must be of a window's language for it to
+    /// become the recording's; under it, the next window is asked too.
+    static constexpr float kLiveLanguageSure = 0.5F;
 
     /// Runs whisper over `window_`, appending finalised segments. Caller must
     /// not hold segmentMutex_.
@@ -129,6 +135,10 @@ private:
     /// their lines transcribed again, from the audio, in that language. The
     /// live transcript had them in the recording's first language, which
     /// whisper translates at best and garbles at worst.
+    /// The accurate pass; `chosen` is the language the user named, or empty
+    /// to keep or detect it as `refineTranscript` describes.
+    EngineStatus refine(std::int64_t noteId, const std::string& audioPath, const std::string& chosen);
+
     void transcribeSpeakersInTheirLanguage(Attribution& attribution,
                                            const std::vector<SpeakerTurn>& turns,
                                            const float* samples, std::size_t count,
@@ -141,6 +151,8 @@ private:
     /// A whisper context of its own, configured as the live one is, for work
     /// that must not share the live model (it may be transcribing meanwhile).
     [[nodiscard]] whisper_context* loadWhisper(const std::string& path) const;
+    /// Where the model of `code`'s own is, or empty when there is none.
+    [[nodiscard]] std::string languageModelPath(const std::string& code) const;
 
     std::mutex         refineMutex_;   // one refinement at a time: ~0.5 GB each
     std::atomic<bool>  refineCancel_{false};
@@ -192,6 +204,12 @@ private:
     /// Owned whisper handle. Declared as an opaque pointer so this header pulls
     /// in no backend type even though it is already private to the library.
     whisper_context* whisper_ = nullptr;
+    /// The live model of the language named in the setting, when it has one
+    /// of its own (languageModelPath); `whisper_` otherwise.
+    whisper_context* liveLanguageModel_ = nullptr;
+    std::string liveLanguageCode_;
+    int  liveBehind_     = 0;      ///< live windows in a row that took longer than they last
+    bool livePreviewOff_ = false;  ///< this session's preview stopped: the phone could not keep up
 
     // TODO(backend): llama_context* / sqlite3* handles land here next.
 };

@@ -295,6 +295,7 @@ NoteDetail NoteStore::loadLocked(std::int64_t noteId, const std::string& recordi
     detail.layout       = note.text(8);
     detail.refined      = note.int32(9) != 0;
     detail.summaryStale = note.int32(10) != 0;
+    detail.languagePinned = note.int32(11) != 0;
 
     Statement speakers(db_, q::kLoadSpeakers);
     speakers.bind(1, noteId);
@@ -422,7 +423,7 @@ EngineStatus NoteStore::markNoteSummaryStale(std::int64_t noteId) {
 EngineStatus NoteStore::replaceWithRefined(std::int64_t noteId,
                                           const std::vector<TranscriptSegment>& segments,
                                           const std::vector<WordTiming>& words,
-                                          const std::string& language) {
+                                          const std::string& language, bool pinLanguage) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (db_ == nullptr) { return EngineStatus::DatabaseFailed; }
     Transaction transaction(db_);
@@ -451,7 +452,7 @@ EngineStatus NoteStore::replaceWithRefined(std::int64_t noteId,
         return EngineStatus::DatabaseFailed;
     }
     if (!language.empty()) {
-        Statement locale(db_, q::kSetLocale);
+        Statement locale(db_, pinLanguage ? q::kSetLocalePinned : q::kSetLocale);
         if (!locale.bind(1, language).bind(2, noteId).run()) { return EngineStatus::DatabaseFailed; }
     }
     if (rebuildChunks(noteId) != EngineStatus::Ok) { return EngineStatus::DatabaseFailed; }
@@ -630,9 +631,9 @@ EngineStatus NoteStore::restoreFrom(const std::string& path, std::vector<Restore
     std::vector<RestoredNote> added;
     for (const auto& [from, audio] : candidates) {
         Statement note(db_, "INSERT INTO main.notes(title, created_at, duration_ms, locale, summary, "
-                            "speaker_count, layout, refined, summary_stale) "
+                            "speaker_count, layout, refined, summary_stale, locale_pinned) "
                             "SELECT title, created_at, duration_ms, locale, summary, speaker_count, layout, "
-                            "refined, summary_stale FROM backup.notes WHERE id = ?;");
+                            "refined, summary_stale, locale_pinned FROM backup.notes WHERE id = ?;");
         if (!note.bind(1, from).run()) { return EngineStatus::DatabaseFailed; }
         const std::int64_t to = sqlite3_last_insert_rowid(db_);
         for (const char* sql : {

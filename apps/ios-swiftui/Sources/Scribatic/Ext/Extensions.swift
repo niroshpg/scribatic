@@ -16,6 +16,11 @@ enum Extensions {
     /// Screens add-ons offer from the notes list, each behind a toolbar button.
     static var screens: [any ExtensionScreen] = []
 
+    /// Sections add-ons put on the Models and Settings screen, above the
+    /// models. That screen is the first one a new install shows, so what is
+    /// here can be reached before the models have downloaded.
+    static var setupSections: [any SetupSection] = []
+
     /// Optional models an installed add-on uses, by file name. Only these are
     /// offered in Models: without the add-on that uses it, a model would be a
     /// download that does nothing.
@@ -37,6 +42,12 @@ enum Extensions {
 @MainActor
 protocol NoteSection {
     func content(note: NoteDetailValue, host: any ExtensionHost) -> AnyView
+}
+
+/// A section on the Models and Settings screen: a `Section` for its list.
+@MainActor
+protocol SetupSection {
+    func content(host: any ExtensionHost) -> AnyView
 }
 
 /// A screen of an add-on's own, pushed from the notes list.

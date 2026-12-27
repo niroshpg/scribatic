@@ -10,6 +10,8 @@ struct NoteDetailView: View {
 
     @State private var note: NoteDetailValue?
     @State private var loaded = false
+    /// Where the player's slider is being dragged to, until it is let go.
+    @State private var scrubbingMs: Double?
     @State private var shareText = ""
     @State private var anonymisedShareText = ""
     @State private var renaming: SpeakerLabelValue?
@@ -43,10 +45,13 @@ struct NoteDetailView: View {
     private enum Rebuild: Identifiable {
         case speakers(Int32)
         case refine
+        /// The recording again in a language the user names.
+        case transcribe(String)
         var id: String {
             switch self {
             case let .speakers(count): "speakers-\(count)"
             case .refine: "refine"
+            case let .transcribe(language): "transcribe-\(language)"
             }
         }
     }
@@ -76,7 +81,8 @@ struct NoteDetailView: View {
         }
         .confirmationDialog("Discard your corrections?", isPresented: rebuildBinding, titleVisibility: .visible,
                             presenting: pendingRebuild) { rebuild in
-            Button(rebuild.id == "refine" ? "Improve transcript" : "Identify speakers", role: .destructive) {
+            Button(rebuild.id == "refine" ? "Improve transcript"
+                   : rebuild.id.hasPrefix("transcribe") ? "Transcribe again" : "Identify speakers", role: .destructive) {
                 run(rebuild)
             }
         } message: { _ in
@@ -263,6 +269,7 @@ struct NoteDetailView: View {
         switch rebuild {
         case let .speakers(count): Task { await model.identifySpeakers(noteID, expected: count) }
         case .refine: model.finishNote(noteID)
+        case let .transcribe(language): model.finishNote(noteID, language: language)
         }
     }
 
@@ -350,8 +357,14 @@ struct NoteDetailView: View {
         // Read here, in the body, so a change to it redraws the cards: a
         // read inside the List's lazily built rows alone isn't tracked.
         let marked = marked
+        // The card the player's slider is on, while it is dragged or once the
+        // recording has been played or stopped part-way: outlined in the
+        // transcript, and named under the slider, where a tap goes to it.
+        let sliderMs = scrubbingMs.map { Int64($0) } ?? (model.playheadNoteID == note.id ? model.playheadMs : 0)
+        let sliding = scrubbingMs != nil || sliderMs > 0 || (model.playingNoteID == note.id && model.playingSpan == nil)
+        let here = sliding ? (blocks.last { $0.startMs <= sliderMs } ?? blocks.first) : nil
         return ScrollViewReader { proxy in
-            cards(note, blocks, marked: marked)
+            cards(note, blocks, marked: marked, here: here, sliderMs: sliderMs)
                 .task(id: model.focus) {
                     guard let focus = model.focus, focus.noteID == noteID, !blocks.isEmpty else { return }
                     let card = (blocks.last { $0.startMs <= focus.atMs } ?? blocks[0]).id
@@ -375,14 +388,17 @@ struct NoteDetailView: View {
         withAnimation { if marked == card { marked = nil } }
     }
 
-    private func cards(_ note: NoteDetailValue, _ blocks: [TranscriptBlock], marked: Int64?) -> some View {
+    private func cards(_ note: NoteDetailValue, _ blocks: [TranscriptBlock], marked: Int64?,
+                       here: TranscriptBlock?, sliderMs: Int64) -> some View {
         List {
             header(note)
                 .listRowBackground(Color.paper)
                 .listRowSeparator(.hidden)
 
             if note.audioURL != nil {
-                player(note)
+                // Named from the start, not only once the slider moves: a line
+                // appearing above the slider as a drag begins ends the drag.
+                player(note, here: here ?? blocks.first, sliderMs: sliderMs)
                     .listRowBackground(Color.paper)
                     .listRowSeparator(.hidden)
             }
@@ -428,8 +444,8 @@ struct NoteDetailView: View {
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: 16)
-                        .stroke(Color.accent, lineWidth: 2)
-                        .opacity(marked == block.id ? 1 : 0)
+                        .strokeBorder(Color.accent, lineWidth: marked == block.id ? 2 : 1.5)
+                        .opacity(marked == block.id || here?.id == block.id ? 1 : 0)
                 }
                 .id(block.id)
                 .contextMenu {
@@ -526,12 +542,16 @@ struct NoteDetailView: View {
         .padding(.vertical, 4)
     }
 
-    /// Playback where it can be seen, rather than inside the More menu.
-    private func player(_ note: NoteDetailValue) -> some View {
+    /// Playback where it can be seen, rather than inside the More menu. The
+    /// slider: a word that was not clear is listened to again from just
+    /// before it, not from the start of the recording.
+    private func player(_ note: NoteDetailValue, here: TranscriptBlock?, sliderMs: Int64) -> some View {
         let playing = model.playingNoteID == note.id
+        let at = model.playheadNoteID == note.id ? min(max(0, model.playheadMs), note.durationMs) : 0
+        let shown = scrubbingMs ?? Double(at)
         return HStack(spacing: 12) {
             Button {
-                if playing { model.stopPlayback() } else { model.play(note) }
+                model.togglePlayback(note)
             } label: {
                 Image(systemName: playing ? "stop.fill" : "play.fill")
                     .font(.system(size: 20, weight: .semibold))
@@ -542,11 +562,58 @@ struct NoteDetailView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(playing ? "Stop playback" : "Play recording")
             VStack(alignment: .leading, spacing: 2) {
-                Text(playing ? "Playing" : "Play recording").font(.uiLabel).foregroundStyle(Color.ink)
-                Text(timestamp(note.durationMs)).font(.timestamp).foregroundStyle(Color.inkMuted)
+                HStack {
+                    Text(playing ? "Playing" : shown > 0 ? "Stopped" : "Play recording").font(.uiLabel).foregroundStyle(Color.ink)
+                    Spacer()
+                    Text("\(timestamp(Int64(shown))) / \(timestamp(note.durationMs))").font(.timestamp).foregroundStyle(Color.inkMuted)
+                        .accessibilityHidden(true)
+                    // Up here, so the words and the slider get the card's whole width.
+                    Button("−5 s") { model.seek(note, to: at - 5000) }
+                        .font(.uiLabel)
+                        .foregroundStyle(Color.accent)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Back 5 seconds")
+                }
+                // Above the slider: under it, the finger dragging it covers the words.
+                if let here {
+                    // The sentence within the card, when it has several: a
+                    // turn can run a minute, and its first words say little
+                    // about what is under the slider.
+                    let part = here.segments.last { $0.startMs <= sliderMs && !$0.text.isEmpty }
+                        ?? here.segments.first { !$0.text.isEmpty }
+                    let name = note.speakers.first(where: { $0.index == here.speaker })?.name.trimmingCharacters(in: .whitespaces) ?? ""
+                    let who = note.isLecture ? "" : "\(name.isEmpty ? "S\(here.speaker + 1)" : name) · "
+                    Button {
+                        model.focus = .init(noteID: note.id, atMs: here.startMs)
+                    } label: {
+                        // A chevron, as on a settings row: without it nothing
+                        // says the sentence can be tapped to go to its card.
+                        HStack(spacing: 6) {
+                            Text("\(who)\(timestamp(part?.startMs ?? here.startMs))  \(part?.text.trimmingCharacters(in: .whitespaces) ?? here.text)")
+                                .font(.uiCaption)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(Color.accent)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Goes to this part of the transcript")
+                }
+                Slider(
+                    value: Binding(get: { shown }, set: { scrubbingMs = $0 }),
+                    in: 0...Double(max(1, note.durationMs))
+                ) { editing in
+                    if !editing, let to = scrubbingMs {
+                        model.seek(note, to: Int64(to))
+                        scrubbingMs = nil
+                    }
+                }
+                .tint(Color.accent)
+                .accessibilityLabel("Position in the recording")
             }
-            .accessibilityHidden(true)
-            Spacer()
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -611,8 +678,28 @@ struct NoteDetailView: View {
                             Label(note.speakerCount > 0 ? "Identify speakers again" : "Identify speakers",
                                   systemImage: "person.2.wave.2")
                         }
-                        Divider()
                     }
+                    // The way out of a language detected wrongly. English
+                    // first: it is the one a wrong guess was most likely meant to be.
+                    if model.canRefine, model.finishingNoteID != noteID {
+                        Menu {
+                            ForEach(["en"] + spokenLanguages.filter { $0 != "en" }.sorted { languageName($0) < languageName($1) },
+                                    id: \.self) { code in
+                                Button {
+                                    rebuild(.transcribe(code))
+                                } label: {
+                                    if code == note.language {
+                                        Label(languageName(code), systemImage: "checkmark")
+                                    } else {
+                                        Text(languageLabel(code, beta: model.betaLanguages))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Transcribe again in…", systemImage: "character.bubble")
+                        }
+                    }
+                    if model.canIdentifySpeakers || model.canRefine { Divider() }
                     Button("Delete recording…", systemImage: "waveform.slash", role: .destructive) {
                         confirmDeleteRecording = true
                     }

@@ -212,10 +212,21 @@ class TranscriptionEngine private constructor(
     /** Whether the accurate model is on the device. */
     fun canRefine(): Boolean = nativeCanRefine(nativeHandle.get())
 
+    /** Whether [language] has a model of its own on the device (Sinhala's, say). */
+    fun hasLanguageModel(language: String): Boolean = nativeHasLanguageModel(nativeHandle.get(), language)
+
     /** The whole recording again with the accurate model; replaces the preview. */
     /** [audio] as for [identifySpeakers]. */
     suspend fun refineTranscript(noteId: Long, audio: File? = null): EngineStatus = withContext(background) {
         withHandle { EngineStatus.from(nativeRefineTranscript(it, noteId, audio?.absolutePath.orEmpty())) }
+    }
+
+    /**
+     * As [refineTranscript], in the [language] the user names ("en"): nothing
+     * is detected, and the note keeps that language from then on.
+     */
+    suspend fun transcribeIn(noteId: Long, language: String, audio: File? = null): EngineStatus = withContext(background) {
+        withHandle { EngineStatus.from(nativeTranscribeIn(it, noteId, audio?.absolutePath.orEmpty(), language)) }
     }
 
     fun refineProgress(): Float = nativeRefineProgress(nativeHandle.get())
@@ -391,7 +402,9 @@ class TranscriptionEngine private constructor(
     private external fun nativeRequestCancel(handle: Long)
     private external fun nativeBeginSession(handle: Long)
     private external fun nativeCanRefine(handle: Long): Boolean
+    private external fun nativeHasLanguageModel(handle: Long, language: String): Boolean
     private external fun nativeRefineTranscript(handle: Long, noteId: Long, audioPath: String): Int
+    private external fun nativeTranscribeIn(handle: Long, noteId: Long, audioPath: String, language: String): Int
     private external fun nativeRefineProgress(handle: Long): Float
     private external fun nativeCancelRefine(handle: Long)
     private external fun nativeSetSegmentSpeaker(handle: Long, noteId: Long, segmentId: Long, speaker: Int): Int

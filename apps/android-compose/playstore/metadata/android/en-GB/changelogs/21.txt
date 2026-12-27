@@ -1,0 +1,5 @@
+• Transcribe again in a language you choose, for a note whose language was detected wrongly
+• Better language detection when a recording starts quietly
+• A slider on the recording: drag to any point, or go back 5 seconds, and the part being played is outlined in the transcript
+• Tap the sentence above the slider to jump to it and correct it
+• Light or dark theme, whatever the phone is set to: Settings, Appearance

@@ -477,6 +477,16 @@ void testRefineSettlesTheLanguage(const Models& models) {
     engine->setLanguage("en");
     assert(engine->refineTranscript(pinned, "") == EngineStatus::Ok);
     assert(engine->loadNote(pinned).language == "en");
+
+    // Named for one note, while the setting detects: that language is used,
+    // and stays when the note is refined again (unnamed, `id` above went to
+    // Spanish). A code whisper does not know is refused.
+    engine->setLanguage("auto");
+    assert(engine->transcribeIn(id, "", "xx") == EngineStatus::InferenceFailed);
+    assert(engine->transcribeIn(id, "", "en") == EngineStatus::Ok);
+    assert(engine->loadNote(id).language == "en" && engine->loadNote(id).languagePinned);
+    assert(engine->refineTranscript(id, "") == EngineStatus::Ok);
+    assert(engine->loadNote(id).language == "en" && "a named language survives refining again");
     scribaticEngineRelease(engine);
 }
 

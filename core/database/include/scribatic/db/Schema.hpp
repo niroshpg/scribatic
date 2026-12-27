@@ -20,7 +20,7 @@
 namespace scribatic::db {
 
 /// Bumped on every migration; compared against `PRAGMA user_version`.
-inline constexpr std::int32_t kSchemaVersion   = 5;
+inline constexpr std::int32_t kSchemaVersion   = 6;
 inline constexpr std::int32_t kEmbeddingDims   = 384;
 inline constexpr std::int32_t kChunkTokenSize  = 256;
 inline constexpr std::int32_t kChunkTokenStride= 64;   ///< overlap for recall
@@ -181,5 +181,13 @@ inline constexpr std::string_view kAddChunkTimes =
     "ALTER TABLE chunks ADD COLUMN end_ms INTEGER NOT NULL DEFAULT 0;";
 inline constexpr std::string_view kAddChunkEmbedding =
     "ALTER TABLE chunks ADD COLUMN embedding BLOB;";
+
+// -- Version 6 ---------------------------------------------------------------
+
+/// 1 when the user said which language the note is in (transcribing it again
+/// in a chosen language): detection then leaves it alone, for the whole
+/// recording and for each speaker.
+inline constexpr std::string_view kAddNoteLocalePinned =
+    "ALTER TABLE notes ADD COLUMN locale_pinned INTEGER NOT NULL DEFAULT 0;";
 
 } // namespace scribatic::db

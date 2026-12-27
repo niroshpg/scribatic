@@ -11,6 +11,7 @@
 
 #include "ComfortNoise.hpp"
 #include "LongPauses.hpp"
+#include "scribatic/core/Utf8.hpp"
 #include "RecordingAudio.hpp"
 #include "TranscriptFormat.hpp"
 #include "whisper.h"
@@ -201,6 +202,12 @@ std::int64_t recordingStartedAt(const std::string& path, const std::string& name
     return ::stat(path.c_str(), &info) == 0 ? static_cast<std::int64_t>(info.st_mtime) : 0;
 }
 
+/// whisper's audio positions (20 ms each, 1500 for its 30 s) for `samples` of
+/// audio given to a language's own model: what the audio fills, and 3 s over.
+int languageAudioContext(std::size_t samples) {
+    return static_cast<int>(std::min<std::size_t>(1500, samples / 320 + 150));
+}
+
 /// Turns what whisper decoded into segments and their words, `offsetMs` being
 /// where the decoded audio starts in the recording. Shared by the live
 /// windows and the accurate pass after Stop.
@@ -314,6 +321,9 @@ void collectSegments(whisper_context* ctx, std::int64_t offsetMs,
             }
         }
         for (std::size_t w = 0; w < words.size(); ++w) {
+            // Words too: speakers are attributed word by word, and a segment's
+            // text is put together again from them.
+            words[w].text = wellFormedUtf8(words[w].text);
             words[w].probability /= static_cast<float>(piecesPerWord[w]);
             // A word lasts until the next one starts. DTW marks onsets only,
             // and an onset-to-onset span is what overlap with a turn needs.
@@ -450,6 +460,11 @@ void EngineImpl::hibernate() noexcept {
     // Order matters: the whisper context holds pointers INTO the mapped
     // weights, so freeing it after munmap would be a use-after-free on a
     // region the kernel has already taken back.
+    if (liveLanguageModel_ != nullptr) {
+        whisper_free(liveLanguageModel_);
+        liveLanguageModel_ = nullptr;
+        liveLanguageCode_.clear();
+    }
     if (whisper_ != nullptr) {
         whisper_free(whisper_);
         whisper_ = nullptr;
@@ -480,6 +495,26 @@ void EngineImpl::beginSession() noexcept {
         std::lock_guard<std::mutex> lock(languageMutex_);
         sessionLanguage_ = languagePreference_ == "auto" ? std::string() : languagePreference_;
     }
+    // A language named in the setting, with a model of its own on the device,
+    // is previewed with that model too: the live model writes Sinhala in
+    // Latin letters, and that is what a Sinhala speaker would watch appear.
+    try {
+        const std::string named = sessionLanguage();
+        const std::string path = languageModelPath(named);
+        if (path.empty() || named != liveLanguageCode_) {
+            if (liveLanguageModel_ != nullptr) { whisper_free(liveLanguageModel_); liveLanguageModel_ = nullptr; }
+            liveLanguageCode_.clear();
+        }
+        if (!path.empty() && liveLanguageModel_ == nullptr) {
+            liveLanguageModel_ = loadWhisper(path);
+            if (liveLanguageModel_ != nullptr) { liveLanguageCode_ = named; }
+        }
+    } catch (...) {
+        liveLanguageModel_ = nullptr;
+        liveLanguageCode_.clear();
+    }
+    liveBehind_ = 0;
+    livePreviewOff_ = false;
     ring_.reset();
     window_.clear();
     decodedSamples_ = 0;
@@ -602,15 +637,45 @@ EngineStatus EngineImpl::decodeWindow(bool flushing) noexcept {
         return EngineStatus::Ok;
     }
 
+    // The language's own model when there is one. It is three times the live
+    // model's size, and a phone that cannot keep up with speech using it
+    // stops previewing: the recording goes on, and its transcript is written
+    // after Stop. Text arriving later and later is worse than none.
+    whisper_context* const live = liveLanguageModel_ != nullptr ? liveLanguageModel_ : whisper_;
+    if (livePreviewOff_) {
+        decodedSamples_ += static_cast<std::int64_t>(window_.size());
+        window_.clear();
+        return EngineStatus::Ok;
+    }
+    const auto began = std::chrono::steady_clock::now();
+    const double windowSeconds = static_cast<double>(window_.size()) / kSampleRate;
+
     whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     params.n_threads        = config_.threadCount > 0 ? config_.threadCount : 4;
     params.translate        = false;
     // A multilingual model is told the session's language once it is known,
     // and detects it until then; an English-only model only has English.
-    const bool multilingual = whisper_is_multilingual(whisper_) != 0;
+    const bool multilingual = whisper_is_multilingual(live) != 0;
     std::string language = multilingual ? sessionLanguage() : std::string("en");
     const bool detecting = language.empty();
-    params.language         = detecting ? "auto" : language.c_str();
+    // Detecting: asked for here, not left to whisper_full, which says what it
+    // chose but not how sure it was. This window is decoded in the best
+    // guess either way; only a sure one becomes the recording's language. An
+    // unsure guess kept for the whole recording is how accented English once
+    // became Persian (0.35, with English at 0.13, from its first 5 s).
+    bool sureOfLanguage = false;
+    if (detecting) {
+        language = "auto";
+        if (whisper_pcm_to_mel(live, window_.data(), static_cast<int>(window_.size()), params.n_threads) == 0) {
+            std::vector<float> probs(static_cast<std::size_t>(whisper_lang_max_id() + 1), 0.0F);
+            const int id = whisper_lang_auto_detect(live, 0, params.n_threads, probs.data());
+            if (id >= 0) {
+                language = whisper_lang_str(id);
+                sureOfLanguage = probs[static_cast<std::size_t>(id)] >= kLiveLanguageSure;
+            }
+        }
+    }
+    params.language         = language.c_str();
     params.detect_language  = false;
     params.no_timestamps    = false;
     // Nothing is allowed to write to stdout from inside a mobile app.
@@ -629,12 +694,22 @@ EngineStatus EngineImpl::decodeWindow(bool flushing) noexcept {
     };
     params.abort_callback_user_data = this;
 
-    const int rc = whisper_full(whisper_, params,
+    if (live == liveLanguageModel_) {
+        // As the pass after Stop gives this model its pieces.
+        params.temperature_inc = 0.0F;
+        params.audio_ctx       = languageAudioContext(window_.size());
+    }
+    const int rc = whisper_full(live, params,
                                 window_.data(),
                                 static_cast<int>(window_.size()));
     if (rc != 0) {
         return cancelRequested_.load(std::memory_order_acquire) ? EngineStatus::Cancelled
                                                                 : EngineStatus::InferenceFailed;
+    }
+    if (live == liveLanguageModel_) {
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+        liveBehind_ = took > windowSeconds ? liveBehind_ + 1 : 0;
+        if (liveBehind_ >= 2) { livePreviewOff_ = true; }
     }
 
     // whisper timestamps are centiseconds relative to the window it was handed,
@@ -643,20 +718,17 @@ EngineStatus EngineImpl::decodeWindow(bool flushing) noexcept {
 
     std::vector<TranscriptSegment> decoded;
     std::vector<std::vector<WordTiming>> decodedWords;
-    collectSegments(whisper_, offsetMs, decoded, decodedWords);
+    collectSegments(live, offsetMs, decoded, decodedWords);
 
     decodedSamples_ += static_cast<std::int64_t>(window_.size());
     window_.clear();
 
-    // The first window with speech decides the recording's language. One
-    // with nothing in it says nothing about the language: keep detecting.
-    if (detecting && !decoded.empty()) {
-        const int id = whisper_full_lang_id(whisper_);
-        const char* code = id >= 0 ? whisper_lang_str(id) : nullptr;
-        if (code != nullptr) {
-            std::lock_guard<std::mutex> lock(languageMutex_);
-            if (sessionLanguage_.empty()) { sessionLanguage_ = code; }
-        }
+    // The first window with speech whose language is clear decides the
+    // recording's. One with nothing in it, or an unsure guess, says too
+    // little: keep detecting.
+    if (detecting && sureOfLanguage && !decoded.empty()) {
+        std::lock_guard<std::mutex> lock(languageMutex_);
+        if (sessionLanguage_.empty()) { sessionLanguage_ = language; }
     }
 
     if (!decoded.empty()) {
@@ -735,9 +807,9 @@ EngineStatus EngineImpl::identifySpeakers(std::int64_t noteId, std::int32_t expe
     // language can drop a speaker's every word, and this is what brings them back.
     const bool voices = std::any_of(turns.begin(), turns.end(),
                                     [&](const SpeakerTurn& t) { return t.speaker != turns.front().speaker; });
-    if (voices) {
-        transcribeSpeakersInTheirLanguage(attribution, turns, audio.samples(), audio.count(),
-                                          loadNote(noteId).language);
+    // A language the user named for this note is everyone's in it.
+    if (const NoteDetail current = loadNote(noteId); voices && !current.languagePinned) {
+        transcribeSpeakersInTheirLanguage(attribution, turns, audio.samples(), audio.count(), current.language);
     }
     return store_.replaceTranscript(noteId, attribution.segments, attribution.speakerCount);
 }
@@ -851,6 +923,31 @@ whisper_context* EngineImpl::loadWhisper(const std::string& path) const {
     return whisper_init_from_file_with_params(path.c_str(), cparams);
 }
 
+std::string EngineImpl::languageModelPath(const std::string& code) const {
+    // A language's own model: a fine-tune of the accurate model, named
+    // ggml-small-<code>-q8_0.bin, beside the accurate model or in the folder
+    // above the database. Sinhala is the first: the general model's Sinhala
+    // is unusable (over 100% word errors), the fine-tune's is not.
+    if (code.empty() || code == "auto" || code.find('/') != std::string::npos) { return {}; }
+    const auto folder = [](const std::string& path) {
+        const std::size_t slash = path.find_last_of('/');
+        return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+    };
+    const std::string file = "/ggml-small-" + code + "-q8_0.bin";
+    for (const std::string& where : {folder(config_.accurateModelPath), folder(folder(config_.databasePath))}) {
+        if (fileExists(where + file)) { return where + file; }
+    }
+    return {};
+}
+
+bool EngineImpl::hasLanguageModel(const std::string& code) const noexcept {
+    try {
+        return !languageModelPath(code).empty();
+    } catch (...) {
+        return false;
+    }
+}
+
 bool EngineImpl::canRefine() const noexcept {
     try {
         return fileExists(config_.accurateModelPath);
@@ -868,6 +965,16 @@ void EngineImpl::cancelRefine() noexcept {
 }
 
 EngineStatus EngineImpl::refineTranscript(std::int64_t noteId, const std::string& audioPath) {
+    return refine(noteId, audioPath, {});
+}
+
+EngineStatus EngineImpl::transcribeIn(std::int64_t noteId, const std::string& audioPath,
+                                      const std::string& language) {
+    if (language.empty() || whisper_lang_id(language.c_str()) < 0) { return EngineStatus::InferenceFailed; }
+    return refine(noteId, audioPath, language);
+}
+
+EngineStatus EngineImpl::refine(std::int64_t noteId, const std::string& audioPath, const std::string& chosen) {
     if (!canRefine()) { return EngineStatus::ModelNotFound; }
     std::lock_guard<std::mutex> lock(refineMutex_);
     const NoteDetail note = loadNote(noteId);
@@ -879,7 +986,19 @@ EngineStatus EngineImpl::refineTranscript(std::int64_t noteId, const std::string
 
     refineCancel_.store(false, std::memory_order_release);
     refineProgress_.store(0.0F, std::memory_order_relaxed);
-    whisper_context* ctx = loadWhisper(config_.accurateModelPath);
+    // A language the user named (for this pass, for this note before, or in
+    // the setting) is transcribed with that language's own model when one is
+    // on the device (languageModelPath). Detected languages never come
+    // here: the general model does the detecting.
+    std::string named = chosen;
+    if (named.empty() && note.languagePinned) { named = note.language; }
+    if (named.empty()) {
+        std::lock_guard<std::mutex> languageLock(languageMutex_);
+        if (languagePreference_ != "auto") { named = languagePreference_; }
+    }
+    std::string modelPath = languageModelPath(named);
+    if (modelPath.empty()) { modelPath = config_.accurateModelPath; }
+    whisper_context* ctx = loadWhisper(modelPath);
     if (ctx == nullptr) { return EngineStatus::ModelLoadFailed; }
     struct Free { whisper_context* c; ~Free() { whisper_free(c); } } freeAtEnd{ctx};
 
@@ -889,16 +1008,23 @@ EngineStatus EngineImpl::refineTranscript(std::int64_t noteId, const std::string
     // Detecting automatically, this model decides the language again from
     // its first 30 s: the preview settled it from one 5 s window with the
     // live model, and quiet or brief speech there can mislead it. A language
-    // the user chose is kept. Per-speaker languages are put right afterwards,
-    // when speakers are identified.
+    // the user chose is kept: the setting's, one named for this pass
+    // (`chosen`), or one named for this note before (pinned). Per-speaker
+    // languages are put right afterwards, when speakers are identified.
     bool redetect = false;
     {
         std::lock_guard<std::mutex> languageLock(languageMutex_);
-        redetect = languagePreference_ == "auto";
+        redetect = languagePreference_ == "auto" && !note.languagePinned;
     }
     std::string language = "en";
     if (whisper_is_multilingual(ctx) != 0) {
-        language = redetect || note.language.empty() || note.language == "auto" ? "auto" : note.language;
+        if (!chosen.empty()) {
+            language = chosen;
+        } else {
+            language = redetect || note.language.empty() || note.language == "auto" ? "auto" : note.language;
+        }
+    } else if (!chosen.empty() && chosen != "en") {
+        return EngineStatus::InferenceFailed;   // an English-only model has only English
     }
     // Deciding: from the stretches that are speech, not the whole first 30 s.
     // Mostly silence detects as anything (a 9 s note with one short phrase in
@@ -938,8 +1064,18 @@ EngineStatus EngineImpl::refineTranscript(std::int64_t noteId, const std::string
             if (id >= 0) {
                 const std::string detected = whisper_lang_str(id);
                 const float sure = probs[static_cast<std::size_t>(id)];
-                // Agreeing with the live pass needs little; overruling it, a lot.
-                if (!known || detected == note.language ? sure >= 0.5F : sure >= 0.8F) { chosen = detected; }
+                // Agreeing with the live pass needs little; overruling it, a
+                // lot — unless this model hears next to nothing of the live
+                // pass's language, which was then a bad guess by the smaller
+                // model (Persian, for English this one put at 0.37 and
+                // Persian under 0.05).
+                const int liveId = known ? whisper_lang_id(note.language.c_str()) : -1;
+                const float live = liveId >= 0 ? probs[static_cast<std::size_t>(liveId)] : 0.0F;
+                if (!known || detected == note.language) {
+                    if (sure >= 0.5F) { chosen = detected; }
+                } else if (sure >= 0.8F || (live < 0.05F && sure >= 0.3F)) {
+                    chosen = detected;
+                }
             }
         }
         if (chosen.empty() && known) { chosen = note.language; }
@@ -979,10 +1115,72 @@ EngineStatus EngineImpl::refineTranscript(std::int64_t noteId, const std::string
     float* writable = audio.writableSamples();
     LongPauses pauses;
     const std::size_t count = writable != nullptr ? pauses.cut(writable, audio.count()) : audio.count();
+    std::vector<TranscriptSegment> decoded;
+    std::vector<std::vector<WordTiming>> decodedWords;
     {
         const ComfortNoise noiseFloor(writable, writable != nullptr ? count : 0, true);
-        if (whisper_full(ctx, params, audio.samples(), static_cast<int>(count)) != 0) {
-            return refineCancel_.load(std::memory_order_acquire) ? EngineStatus::Cancelled : EngineStatus::InferenceFailed;
+        if (modelPath == config_.accurateModelPath) {
+            if (whisper_full(ctx, params, audio.samples(), static_cast<int>(count)) != 0) {
+                return refineCancel_.load(std::memory_order_acquire) ? EngineStatus::Cancelled : EngineStatus::InferenceFailed;
+            }
+            collectSegments(ctx, 0, decoded, decodedWords);
+        } else {
+            // A language's own model was trained on short clips, and given
+            // whisper's usual 30 s it writes the first sentence or two and
+            // stops: two recordings of Sinhala news (2026-12-27) came out at
+            // 65 and 69 words whole, 158 and 104 in pieces. So it is given
+            // 6 to 12 s at a time, each cut at the quietest fifth of a second
+            // in that range, and nothing carried over from the piece before.
+            params.no_context        = true;
+            params.progress_callback = nullptr;
+            // No second attempts at a higher temperature: on 120 Sinhala
+            // clips with known text they made it worse (22.7% of words wrong
+            // against 18.7%) and a quarter slower.
+            params.temperature_inc   = 0.0F;
+            constexpr std::size_t kShortest = kSampleRate * 6;
+            constexpr std::size_t kLongest  = kSampleRate * 12;
+            constexpr std::size_t kQuiet    = kSampleRate / 5;
+            const float* samples = audio.samples();
+            for (std::size_t at = 0; at < count;) {
+                std::size_t end = count;
+                if (count - at > kLongest) {
+                    double window = 0.0;
+                    for (std::size_t i = at + kShortest; i < at + kShortest + kQuiet; ++i) { window += static_cast<double>(samples[i]) * samples[i]; }
+                    double quietest = window;
+                    end = at + kShortest + kQuiet / 2;
+                    for (std::size_t i = at + kShortest + kQuiet; i < at + kLongest; ++i) {
+                        window += static_cast<double>(samples[i]) * samples[i] - static_cast<double>(samples[i - kQuiet]) * samples[i - kQuiet];
+                        if (window < quietest) { quietest = window; end = i - kQuiet / 2; }
+                    }
+                }
+                // As much of whisper's 30 s of audio positions as the piece
+                // fills, and 3 s over. The decoder reads all of them for
+                // every token it writes, and Sinhala is many tokens: on the
+                // same clips 18.1% of words wrong against 18.7% with all
+                // 1500, in a third of the time (a phone took 69 s over an
+                // 83 s recording, 20 s this way).
+                params.audio_ctx = languageAudioContext(end - at);
+                if (end - at >= kSampleRate / 2 &&
+                    whisper_full(ctx, params, samples + at, static_cast<int>(end - at)) == 0) {
+                    const std::size_t before = decoded.size();
+                    collectSegments(ctx, static_cast<std::int64_t>(at) * 1000 / kSampleRate, decoded, decodedWords);
+                    // Such a model writes no timestamps, and whisper then says
+                    // the text lasted its whole 30 s window: every part ran on
+                    // over the next three. A piece's text ends with the piece.
+                    const std::int64_t pieceEnd = static_cast<std::int64_t>(end) * 1000 / kSampleRate;
+                    for (std::size_t k = before; k < decoded.size(); ++k) {
+                        decoded[k].endMs = std::min(decoded[k].endMs, pieceEnd);
+                        decoded[k].startMs = std::min(decoded[k].startMs, decoded[k].endMs);
+                        for (auto& word : decodedWords[k]) {
+                            word.endMs = std::min(word.endMs, pieceEnd);
+                            word.startMs = std::min(word.startMs, word.endMs);
+                        }
+                    }
+                }
+                if (refineCancel_.load(std::memory_order_acquire)) { return EngineStatus::Cancelled; }
+                refineProgress_.store(static_cast<float>(end) / static_cast<float>(count), std::memory_order_relaxed);
+                at = end;
+            }
         }
     }
     // The language this pass detected becomes the note's: a recovered
@@ -991,12 +1189,9 @@ EngineStatus EngineImpl::refineTranscript(std::int64_t noteId, const std::string
     if (language == "auto") {
         const int detected = whisper_full_lang_id(ctx);
         settled = detected >= 0 ? whisper_lang_str(detected) : "en";
-    } else if (detecting || note.language == "auto") {
+    } else if (detecting || note.language == "auto" || !chosen.empty()) {
         settled = language;
     }
-    std::vector<TranscriptSegment> decoded;
-    std::vector<std::vector<WordTiming>> decodedWords;
-    collectSegments(ctx, 0, decoded, decodedWords);
 
     // whisper invents a phrase for a window of silence ("you"), as the live
     // path found; anything said over near-silence is dropped here as well.
@@ -1022,7 +1217,7 @@ EngineStatus EngineImpl::refineTranscript(std::int64_t noteId, const std::string
         segments.push_back(std::move(decoded[k]));
     }
     refineProgress_.store(1.0F, std::memory_order_relaxed);
-    return store_.replaceWithRefined(noteId, segments, words, settled);
+    return store_.replaceWithRefined(noteId, segments, words, settled, !chosen.empty());
 }
 
 EngineStatus EngineImpl::setSegmentSpeaker(std::int64_t noteId, std::int64_t segmentId, std::int32_t speaker) {

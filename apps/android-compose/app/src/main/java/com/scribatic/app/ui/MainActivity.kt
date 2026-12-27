@@ -16,6 +16,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import kotlinx.coroutines.flow.map
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.activity.SystemBarStyle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,6 +41,11 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.ui.graphics.Color
@@ -72,6 +81,10 @@ import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.RadioButton
@@ -137,7 +150,26 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContent {
-            ScribaticTheme {
+            // The same view model the screens use: it is scoped to the activity.
+            val theme by viewModel<TranscriptionViewModel>().uiState.map { it.theme }.collectAsState("system")
+            val dark = when (theme) {
+                "light" -> false
+                "dark" -> true
+                else -> isSystemInDarkTheme()
+            }
+            // The status and navigation bar icons follow the app's theme, not
+            // the phone's, once the two can differ. The scrims are the defaults.
+            DisposableEffect(dark) {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
+                    navigationBarStyle = SystemBarStyle.auto(
+                        android.graphics.Color.argb(0xe6, 0xFF, 0xFF, 0xFF),
+                        android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b),
+                    ) { dark },
+                )
+                onDispose {}
+            }
+            ScribaticTheme(dark) {
                 Surface(modifier = Modifier.fillMaxSize(), color = Scribatic.colors.paper) {
                     ScribaticApp()
                 }
@@ -549,9 +581,7 @@ private fun ModelsScreen(state: TranscriptUiState, viewModel: TranscriptionViewM
                     Column(Modifier.weight(1f)) {
                         Text(languageName(state.spokenLanguage), style = MaterialTheme.typography.bodyLarge, color = c.ink)
                         Text(
-                            if (state.spokenLanguage == AUTO_LANGUAGE) "Each recording's language is worked out from its first words. English is supported; other languages are experimental."
-                            else if (state.spokenLanguage == "en") "Every recording is transcribed as English."
-                            else "Every recording is transcribed as ${languageName(state.spokenLanguage)}. Experimental: results may be poor.",
+                            languageSummary(state.spokenLanguage, state.betaLanguages),
                             style = MaterialTheme.typography.bodySmall,
                             color = c.inkMuted,
                         )
@@ -579,6 +609,29 @@ private fun ModelsScreen(state: TranscriptUiState, viewModel: TranscriptionViewM
                         }
                     }
                     Text(speakers.explanation, style = MaterialTheme.typography.bodySmall, color = c.inkMuted, modifier = Modifier.padding(top = 8.dp))
+                }
+                SectionHeader("Appearance")
+                Column(
+                    Modifier
+                        .padding(horizontal = 16.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.surfaceRaised)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Text("Theme", style = MaterialTheme.typography.bodyLarge, color = c.ink)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                        listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (value, label) ->
+                            FilterChip(
+                                selected = state.theme == value,
+                                onClick = { viewModel.setTheme(value) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    if (state.theme == "system") {
+                        Text("Follows this phone's light or dark setting.", style = MaterialTheme.typography.bodySmall, color = c.inkMuted, modifier = Modifier.padding(top = 8.dp))
+                    }
                 }
                 SectionHeader("Models", "${Formatter.formatShortFileSize(context, wantedBytes)} selected")
             }
@@ -617,8 +670,8 @@ private fun ModelsScreen(state: TranscriptUiState, viewModel: TranscriptionViewM
                         ) {
                             RadioButton(selected = code == state.spokenLanguage, onClick = null)
                             Text(languageName(code), modifier = Modifier.padding(start = 12.dp), color = c.ink)
-                            if (code != AUTO_LANGUAGE && code != "en") {
-                                Text("experimental", modifier = Modifier.padding(start = 8.dp), style = MaterialTheme.typography.bodySmall, color = c.inkMuted)
+                            languageLevel(code, state.betaLanguages)?.let { level ->
+                                Text(level, modifier = Modifier.padding(start = 8.dp), style = MaterialTheme.typography.bodySmall, color = c.inkMuted)
                             }
                         }
                     }
@@ -849,6 +902,8 @@ private fun NoteScreen(id: Long, state: TranscriptUiState, viewModel: Transcript
     var confirmDeleteRecording by remember { mutableStateOf(false) }
     var confirmDeleteNote by remember { mutableStateOf(false) }
     var identifyMenu by remember { mutableStateOf(false) }
+    /** Choosing the language to transcribe the recording in again. */
+    var languageMenu by remember { mutableStateOf(false) }
     var blockMenu by remember { mutableStateOf<TranscriptBlock?>(null) }
     var merging by remember { mutableStateOf(false) }
     var speakersPanel by remember { mutableStateOf(false) }
@@ -946,6 +1001,19 @@ private fun NoteScreen(id: Long, state: TranscriptUiState, viewModel: Transcript
                                             identifyMenu = true
                                         },
                                     )
+                                }
+                                // The way out of a language detected wrongly.
+                                if (note.audioPath != null && state.canRefine && state.finishingNoteId != id) {
+                                    DropdownMenuItem(
+                                        text = { Text("Transcribe again in…") },
+                                        leadingIcon = { Icon(Icons.language, contentDescription = null) },
+                                        onClick = {
+                                            menu = false
+                                            languageMenu = true
+                                        },
+                                    )
+                                }
+                                if (note.audioPath != null && (state.canIdentifySpeakers || state.canRefine)) {
                                     HorizontalDivider(color = c.line)
                                 }
                                 if (note.audioPath != null) {
@@ -996,7 +1064,9 @@ private fun NoteScreen(id: Long, state: TranscriptUiState, viewModel: Transcript
                     note = note,
                     busy = if (state.busy) state.busyStep ?: "Working…" else null,
                     playing = state.playingNoteId == id,
-                    onPlay = { if (state.playingNoteId == id) viewModel.stopPlayback() else viewModel.play(note) },
+                    playheadMs = if (state.playheadNoteId == id) state.playheadMs else 0,
+                    onPlay = { viewModel.togglePlayback(note) },
+                    onSeek = { viewModel.seek(note, it) },
                     onSpeakers = { speakersPanel = true },
                     extras = { Extensions.noteSections.forEach { section -> section.Content(note, viewModel) } },
                     finishing = if (state.finishingNoteId == id) state.finishingStep to state.finishingProgress else null,
@@ -1040,6 +1110,47 @@ private fun NoteScreen(id: Long, state: TranscriptUiState, viewModel: Transcript
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
+        )
+    }
+
+    if (languageMenu && note != null) {
+        AlertDialog(
+            onDismissRequest = { languageMenu = false },
+            title = { Text("Transcribe again in…") },
+            text = {
+                Column {
+                    Text(
+                        "This note was transcribed as ${languageName(note.language)}. Choose the language that " +
+                            "was spoken, and the recording is transcribed again in it.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.inkMuted,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                        // English first: it is the one a wrong guess was most likely meant to be.
+                        items(listOf("en") + spokenLanguages.filter { it != "en" }.sortedBy { languageName(it) }) { code ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        languageMenu = false
+                                        rebuild("Transcribe again") { viewModel.finishNote(id, code) }
+                                    }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(selected = code == note.language, onClick = null)
+                                Text(languageName(code), modifier = Modifier.padding(start = 12.dp), color = c.ink)
+                                languageLevel(code, state.betaLanguages)?.let { level ->
+                                    Text(level, modifier = Modifier.padding(start = 8.dp), style = MaterialTheme.typography.bodySmall, color = c.inkMuted)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { languageMenu = false }) { Text("Cancel") } },
         )
     }
 
@@ -1370,7 +1481,10 @@ private fun NoteBody(
     /** What is being done to the note right now, or null. */
     busy: String?,
     playing: Boolean,
+    /** Where the whole recording is, or was stopped: the player's slider. */
+    playheadMs: Long,
     onPlay: () -> Unit,
+    onSeek: (Long) -> Unit,
     /** The header's "2 speakers": opens the speakers panel. */
     onSpeakers: () -> Unit,
     /** Add-on sections (ext/Extensions.kt), under the player. */
@@ -1396,6 +1510,13 @@ private fun NoteBody(
     // one voice throughout, is a card per paragraph with no one named.
     val blocks = if (note.isLecture) lectureBlocks(note.segments) else discussionBlocks(note.segments)
     var marked by remember { mutableStateOf<Long?>(null) }
+    // The card the player's slider is on, while it is dragged or once the
+    // recording has been played or stopped part-way: marked in the transcript,
+    // and named under the slider, where a tap goes to it for correcting.
+    var dragged by remember { mutableStateOf<Float?>(null) }
+    val sliderMs = dragged?.toLong() ?: playheadMs
+    val here = if ((dragged != null || playheadMs > 0 || (playing && playingSpan == null)) && blocks.isNotEmpty())
+        blocks.indexOfLast { it.startMs <= sliderMs }.coerceAtLeast(0) else -1
     // The card to scroll to, and its key. Taken from focusMs in one effect and
     // shown in another: onFocused() clears focusMs, which restarts the first,
     // and would cancel a scroll still running in it.
@@ -1512,9 +1633,64 @@ private fun NoteBody(
                             )
                         }
                     }
-                    Column {
-                        Text(if (playing) "Playing" else "Play recording", style = MaterialTheme.typography.labelLarge, color = c.ink)
-                        Text(clock(note.durationMs), style = MaterialTheme.typography.labelMedium, color = c.inkMuted)
+                    // The slider: a word that was not clear is listened to again
+                    // from just before it, not from the start of the recording.
+                    Column(Modifier.weight(1f)) {
+                        val length = maxOf(1L, note.durationMs).toFloat()
+                        val at = dragged ?: playheadMs.coerceIn(0L, note.durationMs).toFloat()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (playing) "Playing" else if (at > 0f) "Stopped" else "Play recording",
+                                style = MaterialTheme.typography.labelLarge, color = c.ink, modifier = Modifier.weight(1f),
+                            )
+                            Text("${clock(at.toLong())} / ${clock(note.durationMs)}", style = MaterialTheme.typography.labelMedium, color = c.inkMuted)
+                            // Up here, so the words and the slider get the card's whole width.
+                            TextButton(onClick = { onSeek(maxOf(0L, playheadMs - 5000)) }, contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.height(32.dp)) {
+                                Text("−5 s", color = c.accent)
+                            }
+                        }
+                        // Above the slider: under it, the finger dragging it covers the words.
+                        // From the start, not only once the slider moves, so the
+                        // slider does not shift under the finger as a drag begins.
+                        if (blocks.isNotEmpty()) {
+                            val block = blocks[maxOf(here, 0)]
+                            val who = if (note.isLecture) "" else (note.speakers.firstOrNull { it.index == block.speaker }?.name?.trim().orEmpty().ifEmpty { "S${block.speaker + 1}" }) + " · "
+                            // The sentence within the card, when it has several: a
+                            // turn can run a minute, and its first words say little
+                            // about what is under the slider.
+                            val part = block.segments.lastOrNull { it.startMs <= sliderMs && it.text.isNotEmpty() }
+                                ?: block.segments.firstOrNull { it.text.isNotEmpty() }
+                            // A chevron, as on the settings rows: without it nothing says
+                            // the sentence can be tapped to go to its card.
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClickLabel = "Go to this part of the transcript") { focus = maxOf(here, 0) to block.key }
+                                    .padding(vertical = 4.dp),
+                            ) {
+                                Text(
+                                    "$who${clock(part?.startMs ?: block.startMs)}  ${part?.text?.trim() ?: block.text}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = c.accent,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Icon(Icons.chevronRight, contentDescription = null, tint = c.accent, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        Slider(
+                            value = at,
+                            onValueChange = { dragged = it },
+                            onValueChangeFinished = { dragged?.let { onSeek(it.toLong()) }; dragged = null },
+                            valueRange = 0f..length,
+                            colors = SliderDefaults.colors(thumbColor = c.accent, activeTrackColor = c.accent, inactiveTrackColor = c.fillSecondary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(32.dp)
+                                .semantics { contentDescription = "Position in the recording" },
+                        )
                     }
                 }
             }
@@ -1548,7 +1724,26 @@ private fun NoteBody(
         items(blocks, key = { it.key }) { block ->
             val playing = playingSpan == block.startMs
             val onPlay: (() -> Unit)? = if (note.audioPath != null) ({ onPlayCard(block) }) else null
-            Box(Modifier.background(if (marked == block.key) c.accent.copy(alpha = 0.12f) else Color.Transparent)) {
+            val isHere = here >= 0 && blocks[here].key == block.key
+            Box(
+                Modifier
+                    .background(if (marked == block.key) c.accent.copy(alpha = 0.12f) else Color.Transparent)
+                    // A thin accent line around the card the slider is on, drawn over
+                    // the card's own edge: a tint was too faint to find.
+                    .drawWithContent {
+                        drawContent()
+                        if (isHere) {
+                            val w = 1.5.dp.toPx()
+                            drawRoundRect(
+                                color = c.accent,
+                                topLeft = Offset(16.dp.toPx() + w / 2, 5.dp.toPx() + w / 2),
+                                size = Size(size.width - 32.dp.toPx() - w, size.height - 10.dp.toPx() - w),
+                                cornerRadius = CornerRadius(16.dp.toPx() - w / 2),
+                                style = Stroke(w),
+                            )
+                        }
+                    },
+            ) {
             if (note.isLecture) {
                 LectureCard(block, playing, onPlay) { onCard(block) }
             } else {

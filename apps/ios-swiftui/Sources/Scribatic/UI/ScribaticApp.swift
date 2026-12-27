@@ -15,8 +15,12 @@ struct ScribaticApp: App {
                 // Once, here: system controls (toggles, links, progress, menus)
                 // pick up the brand colour without per-view tints.
                 .tint(Color.accentStrong)
+                // The window exists by now; it does not when the app is created.
+                .onAppear { AppTheme.current.apply() }
         }
         .onChange(of: scenePhase) { _, phase in
+            // A scene made later, such as a second iPad window, gets it too.
+            if phase == .active { AppTheme.current.apply() }
             // Releasing the weight mapping on backgrounding keeps the process
             // footprint well under the jetsam limit for its band.
             if phase == .background {

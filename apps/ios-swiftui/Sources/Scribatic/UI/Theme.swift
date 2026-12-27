@@ -378,3 +378,43 @@ struct FlowLayout: Layout {
 func timestamp(_ ms: Int64) -> String {
     Duration.milliseconds(ms).formatted(.time(pattern: .minuteSecond))
 }
+
+/// Light or dark for the app alone, or whatever the device is set to.
+@MainActor
+enum AppTheme: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    static let key = "theme"
+
+    nonisolated var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+
+    static var current: AppTheme {
+        get { AppTheme(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .system }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+            newValue.apply()
+        }
+    }
+
+    /// Set on the windows, not with `preferredColorScheme`: the setting is
+    /// changed from inside a sheet, and a sheet that is already open does not
+    /// follow a scheme preferred by the view under it.
+    func apply() {
+        let style: UIUserInterfaceStyle = switch self {
+        case .system: .unspecified
+        case .light: .light
+        case .dark: .dark
+        }
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows { window.overrideUserInterfaceStyle = style }
+        }
+    }
+}

@@ -226,6 +226,9 @@ actor ScribaticEngine {
     /// Whether the accurate model is on the device; stats a file.
     nonisolated var canRefine: Bool { engine.canRefine() }
 
+    /// Whether `language` has a model of its own on the device (Sinhala's, say).
+    nonisolated func hasLanguageModel(_ language: String) -> Bool { engine.hasLanguageModel(std.string(language)) }
+
     /// The whole recording again with the accurate model, replacing the live
     /// preview. Minutes for a long recording, so off this actor, like
     /// `identifySpeakers`; the engine loads its own model for it.
@@ -234,6 +237,17 @@ actor ScribaticEngine {
         nonisolated(unsafe) let engine = self.engine
         let path = audio?.path(percentEncoded: false) ?? ""
         let status = await Task.detached(priority: .utility) { engine.refineTranscript(id, std.string(path)) }.value
+        guard status == .Ok else { throw ScribaticEngineError(status: status) }
+    }
+
+    /// As `refineTranscript`, in the language the user names ("en"): nothing
+    /// is detected, and the note keeps that language from then on.
+    nonisolated func transcribeIn(_ id: Int64, language: String, audio: URL? = nil) async throws {
+        nonisolated(unsafe) let engine = self.engine
+        let path = audio?.path(percentEncoded: false) ?? ""
+        let status = await Task.detached(priority: .utility) {
+            engine.transcribeIn(id, std.string(path), std.string(language))
+        }.value
         guard status == .Ok else { throw ScribaticEngineError(status: status) }
     }
 

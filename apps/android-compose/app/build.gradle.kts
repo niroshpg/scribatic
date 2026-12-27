@@ -32,8 +32,8 @@ android {
         applicationId = "com.scribatic.app"
         minSdk        = 28          // AAudio low-latency callback + mmap headroom
         targetSdk     = 36
-        versionCode   = 20
-        versionName   = "1.0.0"
+        versionCode   = 21
+        versionName   = "1.1.0"
 
         ndk {
             // Single ABI: see scribatic.abiFilters in gradle.properties.
@@ -164,6 +164,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.core:core:1.13.1")            // FileProvider, for sharing files
+    // Not used here: the Play libraries (asset delivery, billing) bring in
+    // fragment 1.1.0 through play-services-basement, which Play Console
+    // reports as outdated. Naming a current one replaces it.
+    implementation("androidx.fragment:fragment:1.8.5")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 

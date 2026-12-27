@@ -6,9 +6,11 @@
 // =============================================================================
 #include "scribatic/core/AudioRingBuffer.hpp"
 #include "scribatic/core/EngineInterface.hpp"
+#include "scribatic/core/Utf8.hpp"
 
 #include <cassert>
 #include <cstdio>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -82,12 +84,28 @@ void testStatusDescriptionsAreTotal() {
 
 } // namespace
 
+/// Text from a speech model can end part-way through a character (a Sinhala
+/// word did, 2026-12-27, and Java aborted on it). Whole characters are kept.
+void testTextIsMadeWellFormed() {
+    using scribatic::core::wellFormedUtf8;
+    const std::string sinhala = "\xE0\xB7\x80\xE0\xB7\x99\xE0\xB6\xB1";   // වෙන
+    assert(wellFormedUtf8("plain") == "plain");
+    assert(wellFormedUtf8(sinhala) == sinhala);
+    assert(wellFormedUtf8(sinhala + "\xE0\xB7") == sinhala);                  // cut after two of three bytes
+    assert(wellFormedUtf8("a\xE0\xB7 b") == "a b");                          // in the middle
+    assert(wellFormedUtf8("\x80" "ok") == "ok");                              // a stray continuation byte
+    assert(wellFormedUtf8("\xF0\x9F\x99\x82") == "\xF0\x9F\x99\x82");        // four bytes: an emoji
+    assert(wellFormedUtf8("\xC0\xAF").empty());                             // overlong
+    assert(wellFormedUtf8("").empty());
+}
+
 int main() {
     testWriteReadRoundTrip();
     testOverrunIsReportedNotBlocked();
     testWrapAround();
     testSingleProducerSingleConsumer();
     testStatusDescriptionsAreTotal();
+    testTextIsMadeWellFormed();
     std::printf("scribatic_core: all tests passed\n");
     return 0;
 }

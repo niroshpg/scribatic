@@ -71,11 +71,17 @@ final class TranscriptionModel {
     private(set) var playingNoteID: Int64?
     /// The start of the card being played; nil for the whole recording.
     private(set) var playingSpan: Int64?
+    /// Where a note's recording is, or was when it was stopped: the slider
+    /// under the player. Play goes on from here.
+    private(set) var playheadMs: Int64 = 0
+    private(set) var playheadNoteID: Int64?
     @ObservationIgnored private var spanTask: Task<Void, Never>?
     /// A note-level operation in flight ("Identifying speakers…").
     private(set) var busyNoteID: Int64?
     /// The accurate model is on the device: notes are finished after Stop.
     private(set) var canRefine = false
+    /// Languages with a model of their own on this device: "beta" in the lists.
+    private(set) var betaLanguages: Set<String> = []
     /// The note being finished after Stop, what is happening and how far (-1: unknown).
     private(set) var finishingNoteID: Int64?
     private(set) var finishingStep = ""
@@ -108,8 +114,25 @@ final class TranscriptionModel {
     var showingModels = false
     /// "Downloading models — 40%" while Apple-hosted packs download.
     private(set) var packStatus: String?
+    /// How far the pack download has got, 0 to 1; nil before Apple's first
+    /// report of it, and when nothing is downloading.
+    private(set) var packFraction: Double?
+    /// "445 MB": the size of the pack being downloaded.
+    private(set) var packSize: String?
+    /// The download has not moved for a minute: the setup screen says so and
+    /// offers to start it again, instead of a spinner that never ends.
+    private(set) var packStalled = false
     /// Packs could not be fetched from Apple: the setup screen offers to try again.
     private(set) var packsUnavailable = false
+    /// When the download last moved, for `packStalled`.
+    @ObservationIgnored private var packMovedAt = Date()
+    /// Try again was pressed on a stalled download, or another pack was asked
+    /// for meanwhile: once this pass has ended, the packs are asked for again.
+    @ObservationIgnored private var packRestart = false
+    /// The packs the pass under way is fetching.
+    @ObservationIgnored private var packPass: Set<String> = []
+    /// How long a download may stand still before the screen says so.
+    private static let packStallAfter: TimeInterval = 60
     /// The pack download under way, so switching its model off can stop it.
     @ObservationIgnored private var packDownload: (id: String, task: Task<Void, Error>)?
 
@@ -187,6 +210,7 @@ final class TranscriptionModel {
             try await engine.warmUp()
             canIdentifySpeakers = engine.canIdentifySpeakers
             canRefine = engine.canRefine
+            betaLanguages = Set(spokenLanguages.filter { engine.hasLanguageModel($0) })
             await refreshNotes()
             phase = .ready
             Task { await settleAllRecordings() }
@@ -241,7 +265,16 @@ final class TranscriptionModel {
     /// setup screen offers to try again; the models come only from Apple.
     func fetchWantedPacks() async {
         let missing = Set(models.filter { $0.wanted && !$0.installed }.map { ModelInstaller.packID(for: $0.spec) })
-        guard !missing.isEmpty, packStatus == nil else { return }
+        guard !missing.isEmpty else { return }
+        guard packStatus == nil else {
+            // A pack asked for while others download (Pro's model, bought
+            // during the first download) is fetched once they are done,
+            // not left until the next launch.
+            if !missing.isSubset(of: packPass) { packRestart = true }
+            return
+        }
+        packPass = missing
+        defer { packPass = [] }
 
         // Required pack first: the app can start as soon as it lands, and the
         // 2.5 GB optional one must not keep it waiting.
@@ -254,12 +287,17 @@ final class TranscriptionModel {
             Task { [weak self] in
                 for await update in AssetPackManager.shared.statusUpdates(forAssetPackWithID: id) {
                     switch update {
-                    case let .downloading(_, fraction):
-                        let percent = Int(fraction.fractionCompleted * 100)
+                    case let .downloading(_, progress):
+                        let fraction = progress.fractionCompleted
                         await MainActor.run {
                             // A late update must not bring back a finished download.
                             guard let self, self.packDownload?.id == id else { return }
-                            self.packStatus = "Downloading models — \(percent)%"
+                            if fraction != self.packFraction {
+                                self.packMovedAt = Date()
+                                self.packStalled = false
+                            }
+                            self.packFraction = fraction
+                            self.packStatus = "Downloading models — \(Int(fraction * 100))%"
                         }
                     case .finished, .failed:
                         return
@@ -269,9 +307,25 @@ final class TranscriptionModel {
                 }
             }
             packStatus = "Downloading models"
+            packFraction = nil
+            packSize = ByteCountFormatter.string(
+                fromByteCount: installer.catalog.filter { ModelInstaller.packID(for: $0) == id }.map(\.sizeBytes).reduce(0, +),
+                countStyle: .file)
+            packMovedAt = Date()
+            packStalled = false
             let installer = self.installer
             let download = Task { try await installer.fetchPack(id) }
             packDownload = (id, download)
+            // Apple reports nothing when a download stands still, so the
+            // clock is watched here. Ends with the download.
+            let watch = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(5))
+                    guard let self, !Task.isCancelled, self.packDownload?.id == id else { return }
+                    if Date().timeIntervalSince(self.packMovedAt) > Self.packStallAfter { self.packStalled = true }
+                }
+            }
+            defer { watch.cancel() }
             do {
                 try await download.value
             } catch {
@@ -290,21 +344,39 @@ final class TranscriptionModel {
                 }
             }
             packDownload = nil
+            watch.cancel()
+            packStalled = false
+            packFraction = nil
             refreshModels()
             // First run, blocked only on the required pack: carry on the
             // moment it lands, without waiting for the optional one.
             if engine == nil, modelsNeeded, modelsReady { await continueFromModels() }
         }
         packStatus = nil
+        packSize = nil
         refreshModels()
         // First run, blocked only on the download: carry on.
         if engine == nil, modelsNeeded, modelsReady { await continueFromModels() }
+        if packRestart {
+            packRestart = false
+            packPass = []
+            await fetchWantedPacks()
+        }
     }
 
-    /// After Apple could not deliver the models: ask again.
+    /// After Apple could not deliver the models, or the download stood still:
+    /// ask again. A download still under way is stopped first and asked for
+    /// again once it has; what the system already has of it is its to keep.
     func retryPacks() {
         packsUnavailable = false
-        Task { await fetchWantedPacks() }
+        packStalled = false
+        packMovedAt = Date()
+        if let download = packDownload {
+            packRestart = true
+            download.task.cancel()
+        } else {
+            Task { await fetchWantedPacks() }
+        }
     }
 
     /// From the setup screen: start the engine, or just close if it runs.
@@ -636,7 +708,11 @@ final class TranscriptionModel {
     /// The final transcript: the whole recording again with the accurate
     /// model, then speakers from its words. Queued behind any note still
     /// finishing, so a new recording can start meanwhile.
-    func finishNote(_ id: Int64) {
+    ///
+    /// With a `language`, the recording is transcribed in it whatever was
+    /// detected: for a note whose language was detected wrongly.
+    func finishNote(_ id: Int64, language: String? = nil) {
+        if language != nil, playingNoteID == id { stopPlayback() }
         let previous = finishChain
         finishChain = Task { [weak self] in
             await previous?.value
@@ -652,7 +728,7 @@ final class TranscriptionModel {
                 try await RecordingFiles.withEngineAudio(recording) { audio in
                     // An imported recording has no live preview to improve: its
                     // transcript is written for the first time.
-                    await self.finishSteps(id, engine: engine, audio: audio, fresh: !note.hasText)
+                    await self.finishSteps(id, engine: engine, audio: audio, fresh: !note.hasText, language: language)
                 }
             } catch {
                 self.noteError = "The recording could not be read: \(error.localizedDescription)"
@@ -667,9 +743,11 @@ final class TranscriptionModel {
 
     /// Improving the transcript, then identifying speakers: `audio` is the
     /// recording decoded for the engine, or nil when it reads the WAV itself.
-    private func finishSteps(_ id: Int64, engine: ScribaticEngine, audio: URL?, fresh: Bool) async {
+    private func finishSteps(_ id: Int64, engine: ScribaticEngine, audio: URL?, fresh: Bool,
+                             language: String? = nil) async {
             if self.canRefine {
-                self.finishing(id, fresh ? "Transcribing" : "Improving transcript", 0)
+                self.finishing(id, language.map { "Transcribing in \(languageName($0))" }
+                                   ?? (fresh ? "Transcribing" : "Improving transcript"), 0)
                 let poll = Task { [weak self] in
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .milliseconds(400))
@@ -678,10 +756,14 @@ final class TranscriptionModel {
                     }
                 }
                 do {
-                    try await engine.refineTranscript(id, audio: audio)
+                    if let language {
+                        try await engine.transcribeIn(id, language: language, audio: audio)
+                    } else {
+                        try await engine.refineTranscript(id, audio: audio)
+                    }
                 } catch {
-                    self.noteError = fresh ? "The recording could not be transcribed: \(error)"
-                                           : "The transcript could not be improved: \(error)"
+                    self.noteError = fresh || language != nil ? "The recording could not be transcribed: \(error)"
+                                                              : "The transcript could not be improved: \(error)"
                 }
                 poll.cancel()
                 await self.noteChanged()
@@ -875,21 +957,29 @@ final class TranscriptionModel {
 
     // MARK: - Playback
 
-    /// The whole recording, or one card of it: `fromMs` to `toMs`, with a
-    /// moment either side, since word times can sit a little late or early.
+    /// The whole recording from `fromMs`, or one card of it: `fromMs` to
+    /// `toMs`, with a moment either side, since word times can sit a little
+    /// late or early.
     func play(_ note: NoteDetailValue, fromMs: Int64 = 0, toMs: Int64? = nil) {
         guard let url = note.audioURL else { return }
         stopPlayback()
 
         do {
             let player = try AVAudioPlayer(contentsOf: url)
+            let whole = toMs == nil
             let delegate = PlayerDelegate { [weak self] in
-                Task { @MainActor in self?.stopPlayback() }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.stopPlayback()
+                    // Played to the end: the next Play starts over.
+                    if whole, self.playheadNoteID == note.id { self.playheadMs = 0 }
+                }
             }
             player.delegate = delegate
             self.playerDelegate = delegate
             self.player = player
-            player.currentTime = max(0, Double(fromMs - 300) / 1000)
+            player.currentTime = whole ? min(max(0, Double(fromMs) / 1000), max(0, player.duration - 0.2))
+                                       : max(0, Double(fromMs - 300) / 1000)
             player.play()
             playingNoteID = note.id
             if let toMs {
@@ -902,15 +992,43 @@ final class TranscriptionModel {
                         if player.currentTime >= end { self.stopPlayback(); return }
                     }
                 }
+            } else {
+                playheadNoteID = note.id
+                playheadMs = Int64(player.currentTime * 1000)
+                spanTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(100))
+                        guard let self, let player = self.player, player.isPlaying else { return }
+                        self.playheadMs = Int64(player.currentTime * 1000)
+                    }
+                }
             }
         } catch {
             noteError = error.localizedDescription
         }
     }
 
+    /// Play, from where the slider is; or stop there, to go on from later.
+    func togglePlayback(_ note: NoteDetailValue) {
+        if playingNoteID == note.id { stopPlayback() }
+        else { play(note, fromMs: playheadNoteID == note.id ? playheadMs : 0) }
+    }
+
+    /// The slider moved to `ms`, or "back 5 s": playback goes on from there if it was going.
+    func seek(_ note: NoteDetailValue, to ms: Int64) {
+        let to = min(max(0, ms), max(0, note.durationMs))
+        if playingNoteID == note.id, playingSpan == nil, let player {
+            player.currentTime = Double(to) / 1000
+        }
+        playheadNoteID = note.id
+        playheadMs = to
+    }
+
     func stopPlayback() {
         spanTask?.cancel()
         spanTask = nil
+        // Where it had got to, for the whole recording: Play goes on from there.
+        if let player, playingNoteID != nil, playingSpan == nil { playheadMs = Int64(player.currentTime * 1000) }
         player?.stop()
         player = nil
         playerDelegate = nil

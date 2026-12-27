@@ -110,6 +110,14 @@ struct ModelInstaller: Sendable {
     /// when this install has no Apple-hosted packs — a build from Xcode with
     /// no mock server, for instance; the setup screen then offers to try again.
     func fetchPack(_ id: String) async throws {
+        #if DEBUG
+        // Debug builds only: launched with `-ScribaticStallPacks YES`, the
+        // download never moves, to see what the setup screen says of one
+        // that stands still. Release builds never read it.
+        if UserDefaults.standard.bool(forKey: "ScribaticStallPacks") {
+            try await Task.sleep(for: .seconds(3600))
+        }
+        #endif
         let pack = try await AssetPackManager.shared.assetPack(withID: id)
         try await AssetPackManager.shared.ensureLocalAvailability(of: pack)
     }

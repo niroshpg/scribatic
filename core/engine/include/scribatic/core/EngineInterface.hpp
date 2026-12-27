@@ -139,6 +139,9 @@ public:
     /// True when the accurate model is present: after Stop, the whole
     /// recording can be transcribed again with it.
     [[nodiscard]] virtual bool canRefine() const noexcept = 0;
+    /// Whether `language` (a whisper code) has a model of its own on the
+    /// device, used for it in place of the general one when it is named.
+    [[nodiscard]] virtual bool hasLanguageModel(const std::string& language) const noexcept = 0;
 
     /// Transcribes the note's whole recording again with the accurate model,
     /// in whisper's own 30 s windows with context carried across, and
@@ -153,6 +156,15 @@ public:
     /// (M4A, see `replaceRecording`), which the engine does not decode: the
     /// platform decodes it to a 16 kHz mono WAV and passes that here.
     virtual EngineStatus refineTranscript(std::int64_t noteId, const std::string& audioPath) = 0;
+
+    /// As `refineTranscript`, in a language the user names (an ISO 639-1 code
+    /// such as "en"): for a recording whose language was detected wrongly.
+    /// Nothing is detected; the language becomes the note's and is pinned, so
+    /// later passes (identifying speakers, refining again) keep it. The
+    /// transcript is replaced, corrections made to it included.
+    /// `InferenceFailed` for a code the speech model does not know.
+    virtual EngineStatus transcribeIn(std::int64_t noteId, const std::string& audioPath,
+                                      const std::string& language) = 0;
 
     /// 0..1 through the refinement in progress, for the UI to poll.
     [[nodiscard]] virtual float refineProgress() const noexcept = 0;

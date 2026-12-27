@@ -12,6 +12,7 @@ struct ModelSetupView: View {
     @Bindable var model: TranscriptionModel
     @State private var confirmLeaveOut: TranscriptionModel.ModelRow?
     @State private var speakers = SpeakerIdentification.current
+    @State private var theme = AppTheme.current
 
     private var selectedBytes: Int64 {
         model.models.filter(\.wanted).map(\.bytes).reduce(0, +)
@@ -35,17 +36,13 @@ struct ModelSetupView: View {
                 Picker(selection: Binding(get: { model.spokenLanguage }, set: { model.setSpokenLanguage($0) })) {
                     Text(languageName(autoLanguage)).tag(autoLanguage)
                     ForEach(spokenLanguages.sorted { languageName($0) < languageName($1) }, id: \.self) { code in
-                        Text(code == "en" ? languageName(code) : "\(languageName(code)) · experimental").tag(code)
+                        Text(languageLabel(code, beta: model.betaLanguages)).tag(code)
                     }
                 } label: {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Spoken language").font(.uiBody).foregroundStyle(Color.ink)
-                            Text(model.spokenLanguage == autoLanguage
-                                 ? "Each recording's language is worked out from its first words. English is supported; other languages are experimental."
-                                 : model.spokenLanguage == "en"
-                                 ? "Every recording is transcribed as English."
-                                 : "Every recording is transcribed as \(languageName(model.spokenLanguage)). Experimental: results may be poor.")
+                            Text(languageSummary(model.spokenLanguage, beta: model.betaLanguages))
                                 .font(.uiBodySmall)
                                 .foregroundStyle(Color.inkMuted)
                         }
@@ -69,6 +66,12 @@ struct ModelSetupView: View {
                     .foregroundStyle(Color.inkMuted)
             }
 
+            // Above the models: their list is long, and on a first launch
+            // what an add-on offers here should not need scrolling to find.
+            ForEach(Extensions.setupSections.indices, id: \.self) { index in
+                Extensions.setupSections[index].content(host: model)
+            }
+
             Section {
                 ForEach(model.models) { row in
                     ModelRowView(row: row) { wanted in
@@ -85,6 +88,17 @@ struct ModelSetupView: View {
                     title: "Models",
                     trailing: "\(ByteCountFormatter.string(fromByteCount: selectedBytes, countStyle: .file)) selected"
                 )
+            }
+
+            Section {
+                Picker("Theme", selection: $theme) {
+                    ForEach(AppTheme.allCases) { Text($0.label).tag($0) }
+                }
+                .font(.uiBody)
+                .listRowBackground(Color.surfaceRaised)
+                .onChange(of: theme) { _, new in AppTheme.current = new }
+            } header: {
+                SectionHeader(title: "Appearance")
             }
 
             StorageSection(model: model)
@@ -125,10 +139,40 @@ struct ModelSetupView: View {
             // models come only from the App Store: nothing else hosts them.
             VStack(spacing: 10) {
                 if let status = model.packStatus {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small).tint(Color.accent)
-                        Text(status).font(.uiLabel).foregroundStyle(Color.inkMuted)
-                        Spacer()
+                    // A bar once Apple reports how far it is: a spinner alone
+                    // looks the same moving and stuck.
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            if model.packFraction == nil {
+                                ProgressView().controlSize(.small).tint(Color.accent)
+                            }
+                            Text(status).font(.uiLabel).foregroundStyle(Color.ink)
+                            Spacer()
+                            if let size = model.packSize {
+                                Text(size).font(.timestamp).foregroundStyle(Color.inkMuted)
+                            }
+                        }
+                        if let fraction = model.packFraction {
+                            ProgressView(value: fraction).tint(Color.accent)
+                        }
+                        if model.packStalled {
+                            Text("The download hasn't moved for a minute. Check the connection, or start it again.")
+                                .font(.uiCaption)
+                                .foregroundStyle(Color.caution)
+                        } else {
+                            Text("A one-time download from the App Store. It can take a few minutes; Wi-Fi is best.")
+                                .font(.uiCaption)
+                                .foregroundStyle(Color.inkMuted)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if model.packStalled {
+                        Button {
+                            model.retryPacks()
+                        } label: {
+                            Label("Try again", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(SecondaryButtonStyle())
                     }
                 } else if model.packsUnavailable {
                     Text("The models couldn't be downloaded from the App Store. Check the connection, then try again.")

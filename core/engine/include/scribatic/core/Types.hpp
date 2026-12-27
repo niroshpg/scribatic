@@ -112,6 +112,8 @@ struct NoteDetail {
     bool                           refined = false;
     /// The transcript or its speakers changed after `summary` was written.
     bool                           summaryStale = false;
+    /// The user chose `language` for this note: detection leaves it alone.
+    bool                           languagePinned = false;
 };
 
 /// What restoring a backup did. Notes already here (same title, start and

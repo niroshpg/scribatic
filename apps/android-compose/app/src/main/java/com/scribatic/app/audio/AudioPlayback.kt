@@ -31,6 +31,18 @@ class AudioPlayback {
 
     val isPlaying: Boolean get() = playing.get()
 
+    @Volatile private var startedAtMs = 0L
+
+    /**
+     * Where in the recording playback is: where it started, and what the
+     * speaker has played since. The slider under the player follows this.
+     */
+    val positionMs: Long
+        get() {
+            val head = runCatching { track?.takeIf { it.state == AudioTrack.STATE_INITIALIZED }?.playbackHeadPosition }.getOrNull() ?: 0
+            return startedAtMs + (head.toLong() and 0xFFFFFFFFL) * 1000 / AudioCapture.SAMPLE_RATE
+        }
+
     /**
      * The whole file, or [fromMs] to [toMs] of it: one card of a transcript.
      * [onFinished] is invoked when that runs out, or after [stop].
@@ -67,6 +79,7 @@ class AudioPlayback {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
+        startedAtMs = maxOf(0L, fromMs)
         track = output
         playing.set(true)
         output.play()
